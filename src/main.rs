@@ -50,6 +50,7 @@ struct Store {
     tx: Sender<WorkerResult>,
     rx: Receiver<WorkerResult>,
     flatpak_available: bool,
+    covers: Vec<ImageId>,
     apt_available: bool,
 }
 impl Store {
@@ -67,6 +68,7 @@ impl Store {
             tx,
             rx,
             flatpak_available: command_exists("flatpak"),
+            covers: Vec::new(),
             apt_available: command_exists("apt-cache") && command_exists("apt-get"),
         }
     }
@@ -385,21 +387,59 @@ fn featured() -> Vec<AppEntry> {
 impl App for Store {
     fn setup(&mut self, ctx: &mut Context) {
         self.refresh_installed(ctx.waker());
+        self.covers = (0..12)
+            .map(|i| {
+                let size = 320u32;
+                let mut pixels = Vec::with_capacity((size * size * 4) as usize);
+                let palettes = [
+                    ([0.18, 0.36, 0.78], [0.50, 0.76, 0.98]),
+                    ([0.94, 0.42, 0.18], [0.98, 0.72, 0.30]),
+                    ([0.20, 0.55, 0.46], [0.60, 0.82, 0.63]),
+                    ([0.38, 0.28, 0.72], [0.78, 0.52, 0.78]),
+                    ([0.10, 0.48, 0.72], [0.32, 0.78, 0.82]),
+                    ([0.72, 0.25, 0.38], [0.96, 0.62, 0.52]),
+                ];
+                let (a, b) = palettes[i % palettes.len()];
+                for y in 0..size {
+                    for x in 0..size {
+                        let nx = x as f32 / size as f32;
+                        let ny = y as f32 / size as f32;
+                        let wave = ((nx * 7.0 + ny * 4.0 + i as f32).sin() * 0.5 + 0.5) * 0.28;
+                        let glow = (1.0
+                            - (((nx - 0.68).powi(2) + (ny - 0.28).powi(2)).sqrt() * 1.45))
+                            .clamp(0.0, 1.0)
+                            * 0.28;
+                        for c in 0..3 {
+                            let v = (a[c] * (1.0 - ny) + b[c] * ny + wave * 0.18 + glow * 0.22)
+                                .clamp(0.0, 1.0);
+                            pixels.push((v * 255.0) as u8);
+                        }
+                        pixels.push(255);
+                    }
+                }
+                ctx.add_image(size, size, pixels)
+            })
+            .collect();
     }
+
     fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
         self.poll(ctx);
         let screen = ctx.screen;
         ctx.background().gradient(
-            screen.expand(90.0),
+            screen.expand(48.0),
             0.0,
-            Color::rgb(0.72, 0.81, 0.93),
-            Color::rgb(0.91, 0.94, 0.98),
-            vec2(0.4, 1.0),
+            Color::hex(0xF4F5F8),
+            Color::hex(0xE8EBF1),
+            vec2(0.25, 1.0),
         );
+        ctx.theme.dark = false;
         let waker = ctx.waker();
-        let sidebar = rect(14.0, 14.0, 166.0, screen.height() - 28.0);
-        let content = Rect {
-            min: vec2(sidebar.max.x + 18.0, 0.0),
+        let sidebar = Rect {
+            min: vec2(12.0, 12.0),
+            max: vec2(208.0, screen.max.y - 12.0),
+        };
+        let main = Rect {
+            min: vec2(220.0, 0.0),
             max: screen.max,
         };
         let nav = [
@@ -408,220 +448,16 @@ impl App for Store {
             (Icon::Download, "Updates"),
         ];
 
-        region(
-            ctx,
-            "store-content",
-            content.shrink2(vec2(16.0, 16.0)),
-            |ui| {
-                ui.spacing = 12.0;
-                ui.heading(match self.page {
-                    Page::Discover => "Discover",
-                    Page::Apps => "Explore Apps",
-                    Page::Updates => "Updates",
-                });
-                ui.secondary("Great apps for your SbeamOS desktop");
-                if ui
-                    .search_field(&mut self.query, "Search apps and tools")
-                    .changed()
-                {
-                    if self.query.len() >= 2 {
-                        self.page = Page::Apps;
-                        self.search(waker.clone());
-                    } else if self.query.is_empty() {
-                        self.apps = featured();
-                    }
-                }
-                ui.separator();
-                match self.page {
-                    Page::Discover => {
-                        ui.card(|ui| {
-                            ui.caption("EDITOR'S PICK");
-                            ui.heading("Create without limits.");
-                            ui.label("Discover powerful creative tools for your desktop.");
-                            if ui.prominent_button("Explore creative apps").clicked() {
-                                self.query = "blender".into();
-                                self.search(waker.clone());
-                                self.page = Page::Apps;
-                            }
-                            ui.separator();
-                            ui.strong("BLENDER · 3D STUDIO");
-                            ui.secondary("Model · Animate · Render");
-                            if ui.button("View Blender").clicked() {
-                                self.selected = featured().into_iter().find(|a| a.id == "blender");
-                            }
-                        });
-                        ui.subheading("Essential apps");
-                        ScrollArea::horizontal()
-                            .id("featured")
-                            .height(172.0)
-                            .show(ui, |ui| {
-                                for app in featured() {
-                                    ui.vertical(180.0, |ui| {
-                                        ui.card(|ui| {
-                                            ui.strong(&app.name);
-                                            ui.caption(&app.summary);
-                                            ui.space(6.0);
-                                            if ui
-                                                .button(if app.installed {
-                                                    "Details"
-                                                } else {
-                                                    "Get"
-                                                })
-                                                .clicked()
-                                            {
-                                                self.selected = Some(app.clone());
-                                            }
-                                        });
-                                    });
-                                }
-                            });
-                        ui.subheading("Browse by category");
-                        ui.horizontal(|ui| {
-                            for (label, q) in [
-                                ("Creativity", "gimp"),
-                                ("Development", "git"),
-                                ("Productivity", "libreoffice"),
-                                ("Video", "vlc"),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    self.query = q.into();
-                                    self.search(waker.clone());
-                                    self.page = Page::Apps;
-                                }
-                            }
-                        });
-                    }
-                    Page::Apps => {
-                        ui.subheading(if self.query.is_empty() {
-                            "Popular applications"
-                        } else {
-                            "Search results"
-                        });
-                        if self.busy {
-                            ui.label("Working…");
-                        }
-                        if self.apps.is_empty() && !self.busy {
-                            ui.secondary("No matching applications. Check your software sources and try again.");
-                        }
-                        ScrollArea::new().id("app-results").show_rows(
-                            ui,
-                            74.0,
-                            self.apps.len(),
-                            |ui, range| {
-                                for i in range {
-                                    let app = self.apps[i].clone();
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(320.0, |ui| {
-                                            ui.strong(&app.name);
-                                            ui.secondary(&app.summary);
-                                            ui.caption(&format!(
-                                                "{} · {}",
-                                                app.source.label(),
-                                                app.id
-                                            ));
-                                        });
-                                        if ui
-                                            .button(if app.installed { "Installed" } else { "Get" })
-                                            .clicked()
-                                        {
-                                            self.selected = Some(app);
-                                        }
-                                    });
-                                    ui.separator();
-                                }
-                            },
-                        );
-                    }
-                    Page::Updates => {
-                        ui.subheading("Keep your apps up to date");
-                        ui.card(|ui| {
-                            ui.strong("System software");
-                            ui.label("APT updates are managed by the system package manager.");
-                            if ui.prominent_button("Check for updates").clicked() {
-                                let tx = self.tx.clone();
-                                let wk = waker.clone();
-                                self.busy = true;
-                                self.status = "Checking for updates…".into();
-                                thread::spawn(move || {
-                                    let msg = Command::new("apt")
-                                        .args(["list", "--upgradable"])
-                                        .output()
-                                        .map(|o| {
-                                            format!(
-                                                "{} package updates available",
-                                                String::from_utf8_lossy(&o.stdout)
-                                                    .lines()
-                                                    .skip(1)
-                                                    .count()
-                                            )
-                                        })
-                                        .unwrap_or_else(|e| {
-                                            format!("Could not check updates: {e}")
-                                        });
-                                    let _ = tx.send(WorkerResult::Action(msg));
-                                    if let Some(w) = wk {
-                                        w.wake();
-                                    }
-                                });
-                            }
-                        });
-                        ui.card(|ui| {
-                            ui.strong("Flatpak applications");
-                            ui.label("Update Flatpak apps independently from system packages.");
-                            if self.flatpak_available {
-                                if ui.button("Update all Flatpaks").clicked() {
-                                    let tx = self.tx.clone();
-                                    let wk = waker.clone();
-                                    self.busy = true;
-                                    thread::spawn(move || {
-                                        let msg = Command::new("flatpak")
-                                            .args(["update", "--user", "-y"])
-                                            .output()
-                                            .map(|o| {
-                                                if o.status.success() {
-                                                    "Flatpak apps updated.".into()
-                                                } else {
-                                                    String::from_utf8_lossy(&o.stderr).into_owned()
-                                                }
-                                            })
-                                            .unwrap_or_else(|e| e.to_string());
-                                        let _ = tx.send(WorkerResult::Action(msg));
-                                        if let Some(w) = wk {
-                                            w.wake();
-                                        }
-                                    });
-                                }
-                            } else {
-                                ui.secondary("Flatpak is not installed on this system.");
-                            }
-                        });
-                    }
-                }
-                ui.space(10.0);
-                ui.caption(&self.status);
-                ui.horizontal(|ui| {
-                    ui.caption(if self.apt_available {
-                        "APT source available"
-                    } else {
-                        "APT unavailable"
-                    });
-                    ui.caption(if self.flatpak_available {
-                        "Flathub backend available"
-                    } else {
-                        "Flatpak not installed"
-                    });
-                });
-            },
-        );
-
         Panel::new("store-sidebar", sidebar)
-            .padding(16.0)
+            .corner(24.0)
+            .padding(14.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("Sbeam");
-                    ui.subheading("Store");
+                    ui.strong("Store");
                 });
-                ui.space(18.0);
+                ui.space(24.0);
+                ui.caption("EXPLORE");
                 let mut selected = match self.page {
                     Page::Discover => 0,
                     Page::Apps => 1,
@@ -633,40 +469,209 @@ impl App for Store {
                         2 => Page::Updates,
                         _ => Page::Discover,
                     };
+                    self.selected = None;
                 }
-                ui.separator();
+                ui.space(22.0);
                 ui.caption("LIBRARY");
                 if ui.button("Installed apps").clicked() {
                     self.page = Page::Apps;
                     self.query.clear();
-                    self.apps = self.installed.iter().take(100).cloned().collect();
+                    self.apps = self.installed.clone();
+                }
+                ui.space(22.0);
+                ui.separator();
+                ui.space(8.0);
+                ui.caption("SOFTWARE SOURCES");
+                ui.horizontal(|ui| {
+                    ui.caption(if self.apt_available {
+                        "● APT"
+                    } else {
+                        "○ APT unavailable"
+                    });
+                });
+                ui.caption(if self.flatpak_available {
+                    "● Flathub"
+                } else {
+                    "○ Flatpak not installed"
+                });
+                ui.space(8.0);
+                ui.secondary("A home for great desktop apps.");
+            });
+
+        region(ctx, "store-main", main, |ui| {
+            ui.spacing = 14.0;
+            ui.padded(vec2(30.0, 22.0), |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(360.0, |ui| {
+                        ui.caption("SBEAMOS APP MARKETPLACE");
+                        ui.heading(match self.page { Page::Discover => "Discover", Page::Apps => "Explore apps", Page::Updates => "Updates" });
+                    });
+                    ui.space(16.0);
+                    if ui.search_field(&mut self.query, "Search apps, tools and more").changed() {
+                        if self.query.len() >= 2 {
+                            self.page = Page::Apps;
+                            self.search(waker.clone());
+                        } else if self.query.is_empty() {
+                            self.apps = featured();
+                            self.page = Page::Discover;
+                        }
+                    }
+                });
+                ui.separator();
+                match self.page {
+                    Page::Discover => {
+                        let hero = ui.allocate(vec2(ui.available_width(), 185.0));
+                        let eyebrow = ui.layout_text("FEATURED COLLECTION  ·  CREATIVE TOOLS", &TextStyle::new(12.0).weight(Weight::Semibold));
+                        let headline = ui.layout_text("Make something\nremarkable.", &TextStyle::new(31.0).weight(Weight::Bold));
+                        let desc = ui.layout_text("Powerful tools for ideas that deserve to be seen.", &TextStyle::new(15.0));
+                        let mut p = ui.painter();
+                        p.shadow(hero.translate(vec2(0.0, 6.0)), 26.0, 22.0, Color::black(0.10));
+                        p.gradient(hero, 24.0, Color::hex(0x182B55), Color::hex(0x527CB8), vec2(1.0, 0.55));
+                        p.text(hero.min + vec2(28.0, 27.0), &eyebrow, Color::hex(0xD7E5FF));
+                        p.text(hero.min + vec2(28.0, 57.0), &headline, Color::WHITE);
+                        p.text(hero.min + vec2(28.0, 151.0), &desc, Color::hex(0xE1E9F7));
+                        if ui.add(Button::new("Explore creative apps").prominent()).clicked() {
+                            self.query = "blender".into();
+                            self.page = Page::Apps;
+                            self.search(waker.clone());
+                        }
+                        ui.space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.heading("Apps we love");
+                            ui.space(12.0);
+                            ui.secondary("A few essentials to get you started");
+                        });
+                        ScrollArea::horizontal().id("featured-apps").height(205.0).show(ui, |ui| {
+                            for (i, app) in featured().iter().enumerate() {
+                                ui.vertical(174.0, |ui| {
+                                    let cover = self.covers.get(i % self.covers.len().max(1)).copied().unwrap_or_default();
+                                    ui.image(cover, vec2(148.0, 94.0), 18.0);
+                                    ui.space(5.0);
+                                    ui.strong(&app.name);
+                                    ui.secondary(&app.summary);
+                                    if ui.button(if app.installed { "Details" } else { "Get" }).clicked() {
+                                        self.selected = Some(app.clone());
+                                    }
+                                });
+                            }
+                        });
+                        ui.space(8.0);
+                        ui.heading("Explore categories");
+                        ui.horizontal(|ui| {
+                            for (label, query) in [("Creativity", "blender"), ("Productivity", "libreoffice"), ("Video", "vlc"), ("Development", "git")] {
+                                if ui.button(label).clicked() {
+                                    self.query = query.into();
+                                    self.page = Page::Apps;
+                                    self.search(waker.clone());
+                                }
+                            }
+                        });
+                    }
+                    Page::Apps => {
+                        ui.horizontal(|ui| {
+                            ui.heading(if self.query.is_empty() { "Popular apps" } else { "Search results" });
+                            ui.space(12.0);
+                            ui.secondary(&self.status);
+                        });
+                        if self.busy { ui.label("Searching software sources…"); }
+                        if self.apps.is_empty() && !self.busy {
+                            ui.card(|ui| {
+                                ui.heading("No apps found");
+                                ui.secondary("Try another search, or check that your software sources are available.");
+                            });
+                        }
+                        ScrollArea::new().id("app-results").show_rows(ui, 94.0, self.apps.len(), |ui, rows| {
+                            for i in rows {
+                                let app = self.apps[i].clone();
+                                ui.horizontal(|ui| {
+                                    let cover = self.covers.get(i % self.covers.len().max(1)).copied().unwrap_or_default();
+                                    ui.image(cover, vec2(62.0, 62.0), 14.0);
+                                    ui.vertical(340.0, |ui| {
+                                        ui.strong(&app.name);
+                                        ui.secondary(&app.summary);
+                                        ui.caption(&format!("{}  ·  {}", app.source.label(), app.id));
+                                    });
+                                    if ui.button(if app.installed { "Open details" } else { "Get" }).clicked() {
+                                        self.selected = Some(app);
+                                    }
+                                });
+                                ui.separator();
+                            }
+                        });
+                    }
+                    Page::Updates => {
+                        ui.heading("Keep everything up to date");
+                        ui.secondary("Updates from your system and app repositories.");
+                        ui.card(|ui| {
+                            ui.strong("System packages");
+                            ui.secondary("Check for updates from your configured APT repositories.");
+                            if ui.add(Button::new("Check for updates").prominent()).clicked() {
+                                let tx = self.tx.clone();
+                                let wk = waker.clone();
+                                self.busy = true;
+                                thread::spawn(move || {
+                                    let msg = Command::new("apt").args(["list", "--upgradable"]).output()
+                                        .map(|o| format!("{} package updates available", String::from_utf8_lossy(&o.stdout).lines().skip(1).count()))
+                                        .unwrap_or_else(|e| format!("Could not check updates: {e}"));
+                                    let _ = tx.send(WorkerResult::Action(msg));
+                                    if let Some(w) = wk { w.wake(); }
+                                });
+                            }
+                        });
+                        ui.card(|ui| {
+                            ui.strong("Flatpak applications");
+                            ui.secondary("Update apps installed from Flathub.");
+                            if self.flatpak_available {
+                                if ui.add(Button::new("Update all Flatpaks").prominent()).clicked() {
+                                    let tx = self.tx.clone();
+                                    let wk = waker.clone();
+                                    self.busy = true;
+                                    thread::spawn(move || {
+                                        let msg = Command::new("flatpak").args(["update", "--user", "-y"]).output()
+                                            .map(|o| if o.status.success() { "Flatpak apps updated.".into() } else { String::from_utf8_lossy(&o.stderr).into_owned() })
+                                            .unwrap_or_else(|e| e.to_string());
+                                        let _ = tx.send(WorkerResult::Action(msg));
+                                        if let Some(w) = wk { w.wake(); }
+                                    });
+                                }
+                            } else { ui.secondary("Flatpak is not installed on this system."); }
+                        });
+                    }
                 }
                 ui.space(12.0);
-                ui.caption("SBEAMOS");
-                ui.secondary("APT + Flatpak");
-                ui.secondary("One place for your apps");
+                ui.caption(&self.status);
             });
+        });
 
         if let Some(app) = self.selected.clone() {
             let mut open = true;
-            sheet(ctx, Id::new("app-detail"), &mut open, 470.0, 340.0, |ui| {
-                ui.heading(&app.name);
-                ui.secondary(&app.summary);
-                ui.caption(&format!("{} · {}", app.source.label(), app.id));
+            sheet(ctx, Id::new("app-detail"), &mut open, 520.0, 410.0, |ui| {
+                let cover = self.covers.first().copied().unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.image(cover, vec2(112.0, 112.0), 22.0);
+                    ui.vertical(300.0, |ui| {
+                        ui.heading(&app.name);
+                        ui.secondary(&app.summary);
+                        ui.caption(&format!("{} · {}", app.source.label(), app.id));
+                    });
+                });
                 ui.separator();
-                ui.label("Package metadata is provided by the selected software source.");
+                ui.heading("About this app");
+                ui.label(
+                    "Discover, install and manage software from your configured repositories.",
+                );
                 ui.space(12.0);
                 ui.horizontal(|ui| {
                     if app.installed {
-                        if ui.button("Uninstall").clicked() {
+                        if ui.add(Button::new("Uninstall")).clicked() {
                             self.perform(app.clone(), false, waker.clone());
                             self.selected = None;
                         }
-                    } else if ui.prominent_button("Get").clicked() {
+                    } else if ui.add(Button::new("Get").prominent()).clicked() {
                         self.perform(app.clone(), true, waker.clone());
                         self.selected = None;
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.button("Done").clicked() {
                         self.selected = None;
                     }
                 });
@@ -677,12 +682,13 @@ impl App for Store {
         }
     }
 }
+
 fn main() -> Result<(), String> {
     run(
         Options {
             title: "Sbeam Store".into(),
-            size: (1180.0, 790.0),
-            min_size: (620.0, 360.0),
+            size: (1240.0, 760.0),
+            min_size: (860.0, 620.0),
             ..Default::default()
         },
         Store::new(),
