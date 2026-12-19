@@ -1228,8 +1228,7 @@ remarkable.",
                                         });
                                         if ui.button("Open").clicked() {
                                             if let Err(error) = launch_app(&app) {
-                                                self.status = error.clone();
-                                                ctx.toast(Some(Icon::Info), error);
+                                                self.status = error;
                                             }
                                         }
                                     });
