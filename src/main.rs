@@ -348,7 +348,7 @@ impl Store {
                     if generation != self.search_generation {
                         continue;
                     }
-                    for app in a.iter().take(20) {
+                    for app in a.iter() {
                         let key = icon_key(&app.id).to_string();
                         if !self.image_cache.contains_key(&key) {
                             if let Some(path) = icon_path(&app.id, &app.name) {
@@ -464,7 +464,12 @@ fn icon_path(id: &str, name: &str) -> Option<std::path::PathBuf> {
             return Some(file);
         }
     }
-    let mut names = vec![id.to_string(), name.to_lowercase().replace(' ', "-")];
+    let key = icon_key(id);
+    let mut names = vec![
+        key.to_string(),
+        id.to_string(),
+        name.to_lowercase().replace(' ', "-"),
+    ];
     for dir in ["/usr/share/applications", "/usr/local/share/applications"] {
         if let Ok(entries) = fs::read_dir(dir) {
             for e in entries.flatten() {
@@ -675,7 +680,8 @@ impl App for Store {
             if let Some(path) = icon_path(&app.id, &app.name) {
                 if let Some(rgba) = decode_image(&path, 256) {
                     let image = ctx.add_image(256, 256, rgba);
-                    self.image_cache.insert(app.id.clone(), image);
+                    self.image_cache
+                        .insert(icon_key(&app.id).to_string(), image);
                 }
             }
         }
@@ -1022,11 +1028,11 @@ remarkable.",
             if !self.detail_loaded {
                 let (developer, version, urls) = app_screenshots(&app);
                 self.detail_meta = (developer, version);
-                if !self.image_cache.contains_key(&app.id) {
+                if !self.image_cache.contains_key(icon_key(&app.id)) {
                     if let Some(path) = icon_path(&app.id, &app.name) {
                         if let Some(rgba) = decode_image(&path, 256) {
                             let img = ctx.add_image(256, 256, rgba);
-                            self.image_cache.insert(app.id.clone(), img);
+                            self.image_cache.insert(icon_key(&app.id).to_string(), img);
                         }
                     }
                 }
