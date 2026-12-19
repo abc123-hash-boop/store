@@ -728,33 +728,37 @@ fn mac_sidebar_list(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) -
         let active = index == *selected;
         let fill = ui.surface.strong_fill_color();
         let text = ui.surface.text_color();
-        let mut painter = ui.painter();
-        if active {
-            painter.fill(response.rect, 8.0, fill);
-        } else if response.hovered {
-            painter.fill(response.rect, 8.0, fill.fade(0.35));
-        }
-        let icon_color = if active { ui.ctx.theme.accent } else { text };
-        painter.icon(
-            vec2(response.rect.min.x + 14.0, response.rect.center().y),
-            17.0,
-            *icon,
-            icon_color,
-        );
-        let style = TextStyle::new(ui.ctx.theme.body_size).weight(if active {
+        let accent = ui.ctx.theme.accent;
+        let body_size = ui.ctx.theme.body_size;
+        let style = TextStyle::new(body_size).weight(if active {
             Weight::Semibold
         } else {
             Weight::Medium
         });
         let layout = ui.layout_text(label, &style);
-        painter.text(
-            vec2(
-                response.rect.min.x + 38.0,
-                response.rect.center().y - layout.size.y * 0.5,
-            ),
-            &layout,
-            text,
-        );
+        {
+            let mut painter = ui.painter();
+            if active {
+                painter.fill(response.rect, 8.0, fill);
+            } else if response.hovered {
+                painter.fill(response.rect, 8.0, fill.fade(0.35));
+            }
+            let icon_color = if active { accent } else { text };
+            painter.icon(
+                vec2(response.rect.min.x + 14.0, response.rect.center().y),
+                17.0,
+                *icon,
+                icon_color,
+            );
+            painter.text(
+                vec2(
+                    response.rect.min.x + 38.0,
+                    response.rect.center().y - layout.size.y * 0.5,
+                ),
+                &layout,
+                text,
+            );
+        }
         ui.focus_ring(response.id, response.rect, 8.0);
     }
     ui.spacing = old_spacing;
