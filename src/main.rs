@@ -715,6 +715,52 @@ fn featured() -> Vec<AppEntry> {
     .collect()
 }
 
+fn mac_sidebar_list(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) -> bool {
+    let before = *selected;
+    let width = ui.available_width();
+    let old_spacing = ui.spacing;
+    ui.spacing = 3.0;
+    for (index, (icon, label)) in items.iter().enumerate() {
+        let response = ui.allocate_response(vec2(width, 34.0), Sense::Press);
+        if response.clicked {
+            *selected = index;
+        }
+        let active = index == *selected;
+        let fill = ui.surface.strong_fill_color();
+        let text = ui.surface.text_color();
+        let mut painter = ui.painter();
+        if active {
+            painter.fill(response.rect, 8.0, fill);
+        } else if response.hovered {
+            painter.fill(response.rect, 8.0, fill.fade(0.35));
+        }
+        let icon_color = if active { ui.ctx.theme.accent } else { text };
+        painter.icon(
+            vec2(response.rect.min.x + 14.0, response.rect.center().y),
+            17.0,
+            *icon,
+            icon_color,
+        );
+        let style = TextStyle::new(ui.ctx.theme.body_size).weight(if active {
+            Weight::Semibold
+        } else {
+            Weight::Medium
+        });
+        let layout = ui.layout_text(label, &style);
+        painter.text(
+            vec2(
+                response.rect.min.x + 38.0,
+                response.rect.center().y - layout.size.y * 0.5,
+            ),
+            &layout,
+            text,
+        );
+        ui.focus_ring(response.id, response.rect, 8.0);
+    }
+    ui.spacing = old_spacing;
+    before != *selected
+}
+
 impl App for Store {
     fn setup(&mut self, ctx: &mut Context) {
         self.refresh_installed(ctx.waker());
@@ -741,12 +787,14 @@ impl App for Store {
         );
         ctx.theme.dark = false;
         let waker = ctx.waker();
+        // macOS App Store-style sidebar: a flush, full-height native
+        // navigation column rather than a floating rounded brand card.
         let sidebar = Rect {
-            min: vec2(12.0, 12.0),
-            max: vec2(208.0, screen.max.y - 12.0),
+            min: vec2(0.0, 0.0),
+            max: vec2(224.0, screen.max.y),
         };
         let main = Rect {
-            min: vec2(220.0, 0.0),
+            min: vec2(224.0, 0.0),
             max: screen.max,
         };
         let nav = [
@@ -756,21 +804,18 @@ impl App for Store {
         ];
 
         Panel::new("store-sidebar", sidebar)
-            .corner(24.0)
-            .padding(14.0)
+            .corner(0.0)
+            .padding(18.0)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("Sbeam");
-                    ui.strong("Store");
-                });
-                ui.space(24.0);
-                ui.caption("EXPLORE");
+                // Leave room for the native window controls in the titlebar.
+                ui.space(34.0);
+                ui.caption("BROWSE");
                 let mut selected = match self.page {
                     Page::Discover => 0,
                     Page::Apps => 1,
                     Page::Updates => 2,
                 };
-                if nav_list(ui, &mut selected, &nav) {
+                if mac_sidebar_list(ui, &mut selected, &nav) {
                     self.page = match selected {
                         1 => Page::Apps,
                         2 => Page::Updates,
@@ -778,17 +823,22 @@ impl App for Store {
                     };
                     self.selected = None;
                 }
-                ui.space(22.0);
+                ui.space(24.0);
+                ui.separator();
+                ui.space(16.0);
                 ui.caption("LIBRARY");
-                if ui.button("Installed apps").clicked() {
+                let mut library_selected =
+                    usize::from(self.page == Page::Apps && self.query.is_empty());
+                if mac_sidebar_list(ui, &mut library_selected, &[(Icon::Grid, "Installed")]) {
                     self.page = Page::Apps;
                     self.query.clear();
                     self.apps = self.installed.clone();
+                    self.selected = None;
                 }
-                ui.space(22.0);
+                ui.space(24.0);
                 ui.separator();
-                ui.space(8.0);
-                ui.caption("SOFTWARE SOURCES");
+                ui.space(14.0);
+                ui.caption("SOURCES");
                 ui.horizontal(|ui| {
                     ui.caption(if self.apt_available {
                         "● APT"
@@ -801,8 +851,6 @@ impl App for Store {
                 } else {
                     "○ Flatpak not installed"
                 });
-                ui.space(8.0);
-                ui.secondary("A home for great desktop apps.");
             });
 
         region(ctx, "store-main", main, |ui| {
