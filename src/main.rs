@@ -433,6 +433,44 @@ fn command_error(stderr: &[u8], fallback: &str) -> String {
         lines.into_iter().rev().collect::<Vec<_>>().join(" · ")
     }
 }
+fn desktop_entry_icon(
+    path: &std::path::Path,
+    contents: &str,
+    id: &str,
+    name: &str,
+) -> Option<String> {
+    let main_group = contents
+        .split("[Desktop Entry]")
+        .nth(1)?
+        .split("\n[")
+        .next()
+        .unwrap_or("");
+    let desktop_name = path.file_stem().and_then(|v| v.to_str()).unwrap_or("");
+    let exec_name = main_group
+        .lines()
+        .find_map(|line| line.strip_prefix("Exec="))
+        .and_then(|value| value.split_whitespace().next())
+        .map(|value| {
+            std::path::Path::new(value.trim_matches('"'))
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+        })
+        .unwrap_or("");
+    let expected_name = name.to_lowercase().replace(' ', "-");
+    if desktop_name.eq_ignore_ascii_case(id)
+        || exec_name.eq_ignore_ascii_case(id)
+        || desktop_name.eq_ignore_ascii_case(&expected_name)
+    {
+        main_group.lines().find_map(|line| {
+            line.strip_prefix("Icon=")
+                .map(|value| value.trim().to_string())
+        })
+    } else {
+        None
+    }
+}
+
 fn icon_path(id: &str, name: &str) -> Option<std::path::PathBuf> {
     let flatpak_id = match id {
         "firefox" => "org.mozilla.firefox",
@@ -475,14 +513,9 @@ fn icon_path(id: &str, name: &str) -> Option<std::path::PathBuf> {
             for e in entries.flatten() {
                 let p = e.path();
                 if p.extension().is_some_and(|x| x == "desktop") {
-                    if let Ok(t) = fs::read_to_string(p) {
-                        if t.to_lowercase().contains(&id.to_lowercase()) {
-                            if let Some(i) = t
-                                .lines()
-                                .find_map(|l| l.strip_prefix("Icon=").map(str::trim))
-                            {
-                                names.insert(0, i.to_string());
-                            }
+                    if let Ok(contents) = fs::read_to_string(&p) {
+                        if let Some(icon) = desktop_entry_icon(&p, &contents, id, name) {
+                            names.insert(0, icon);
                         }
                     }
                 }
@@ -1146,7 +1179,8 @@ fn main() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::command_error;
+    use super::{command_error, desktop_entry_icon};
+    use std::path::Path;
 
     #[test]
     fn command_error_uses_fallback_for_empty_stderr() {
@@ -1168,6 +1202,35 @@ four
                 "fallback"
             ),
             "two · three · four"
+        );
+    }
+
+    #[test]
+    fn chromium_does_not_match_a_claude_comment_mentioning_chromium() {
+        let claude = "[Desktop Entry]\nName=Claude\nExec=claude-desktop %U\nIcon=claude-desktop\n# Chromium derives this WM_CLASS\n";
+        assert_eq!(
+            desktop_entry_icon(
+                Path::new("com.anthropic.Claude.desktop"),
+                claude,
+                "chromium",
+                "Chromium Web Browser"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn chromium_matches_its_own_desktop_entry_icon() {
+        let chromium = "[Desktop Entry]\nName=Chromium Web Browser\nExec=/usr/bin/chromium %U\nIcon=chromium\n";
+        assert_eq!(
+            desktop_entry_icon(
+                Path::new("chromium.desktop"),
+                chromium,
+                "chromium",
+                "Chromium Web Browser"
+            )
+            .as_deref(),
+            Some("chromium")
         );
     }
 }
