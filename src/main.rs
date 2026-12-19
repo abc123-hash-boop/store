@@ -487,6 +487,65 @@ fn command_error(stderr: &[u8], fallback: &str) -> String {
         lines.into_iter().rev().collect::<Vec<_>>().join(" · ")
     }
 }
+fn launch_app(app: &AppEntry) -> Result<(), String> {
+    if app.source == Source::Flatpak {
+        let status = Command::new("flatpak")
+            .args(["run", &app.id])
+            .spawn()
+            .map_err(|e| format!("Could not launch {}: {e}", app.name))?;
+        drop(status);
+        return Ok(());
+    }
+
+    let mut dirs = vec![
+        std::path::PathBuf::from("/usr/share/applications"),
+        std::path::PathBuf::from("/usr/local/share/applications"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(std::path::PathBuf::from(home).join(".local/share/applications"));
+    }
+    for dir in dirs {
+        let Ok(files) = fs::read_dir(dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().is_none_or(|ext| ext != "desktop") {
+                continue;
+            }
+            let owner = Command::new("dpkg-query")
+                .args(["-S", path.to_string_lossy().as_ref()])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .next()
+                        .map(str::to_owned)
+                });
+            let Some(owner) = owner else { continue };
+            let package = owner
+                .split_once(": ")
+                .map(|(p, _)| p)
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("");
+            if package != app.id {
+                continue;
+            }
+            Command::new("gio")
+                .arg("launch")
+                .arg(&path)
+                .spawn()
+                .map_err(|e| format!("Could not launch {}: {e}", app.name))?;
+            return Ok(());
+        }
+    }
+    Err(format!("No launch entry was found for {}.", app.name))
+}
+
 fn desktop_entry_icon(
     path: &std::path::Path,
     contents: &str,
@@ -1167,7 +1226,12 @@ remarkable.",
                                                 app.id
                                             ));
                                         });
-                                        ui.caption("Installed");
+                                        if ui.button("Open").clicked() {
+                                            if let Err(error) = launch_app(&app) {
+                                                self.status = error.clone();
+                                                ctx.toast(Some(Icon::Info), error);
+                                            }
+                                        }
                                     });
                                     ui.separator();
                                 }
