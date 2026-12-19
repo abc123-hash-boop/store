@@ -40,7 +40,7 @@ APT uses the system's configured repositories and local package indexes. Flatpak
 ## Security and limitations
 
 - Package identifiers are passed as process arguments, never interpolated into shell commands.
-- APT package changes require a PolicyKit authorization prompt.
+- APT package changes automatically request administrator authorization for non-root users. A working desktop PolicyKit authentication agent is required; when already root, commands run directly.
 - Flatpak installs are user-scoped; system-wide Flatpak administration is not exposed.
 - AppStream metadata and screenshots are only available when the relevant metadata is installed or published by a configured source. Apps without published screenshots show an explicit unavailable state.
 - Ratings and editorial reviews are not fabricated; they are not displayed unless a trusted metadata source is integrated.

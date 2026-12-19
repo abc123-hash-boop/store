@@ -327,19 +327,17 @@ impl Store {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = match app.source {
-                Source::Apt => {
-                    if !command_exists("pkexec") {
-                        Err("Administrator authorization (pkexec) is not installed.".into())
-                    } else {
-                        let mut c = Command::new("pkexec");
-                        c.arg("apt-get")
+                Source::Apt => match administrator_command("apt-get") {
+                    Ok(mut command) => {
+                        command
                             .arg(if install { "install" } else { "remove" })
                             .arg("-y")
                             .arg("--")
                             .arg(&app.id);
-                        run_action(c, &app.name, install)
+                        run_action(command, &app.name, install)
                     }
-                }
+                    Err(error) => Err(error),
+                },
                 Source::Flatpak => {
                     if !command_exists("flatpak") {
                         Err("Flatpak is not installed.".into())
@@ -437,6 +435,23 @@ impl Store {
         }
     }
 }
+fn administrator_command(program: &str) -> Result<Command, String> {
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .map_err(|e| format!("Could not determine current user: {e}"))?;
+    let is_root = uid.status.success() && String::from_utf8_lossy(&uid.stdout).trim() == "0";
+    if is_root {
+        Ok(Command::new(program))
+    } else if command_exists("pkexec") {
+        let mut command = Command::new("pkexec");
+        command.arg(program);
+        Ok(command)
+    } else {
+        Err("Administrator authorization is unavailable. Install pkexec and ensure a PolicyKit authentication agent is running.".into())
+    }
+}
+
 fn command_exists(c: &str) -> bool {
     Command::new("sh")
         .args(["-c", "command -v \"$1\" >/dev/null 2>&1", "sh", c])
