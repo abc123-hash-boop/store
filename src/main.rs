@@ -36,6 +36,7 @@ enum WorkerResult {
     Search(u64, Vec<AppEntry>, String),
     Installed(Vec<AppEntry>, String),
     Action(String),
+    Icon(String, Option<Vec<u8>>),
 }
 
 struct Store {
@@ -52,6 +53,7 @@ struct Store {
     flatpak_available: bool,
     apt_available: bool,
     image_cache: std::collections::HashMap<String, ImageId>,
+    icon_attempted: std::collections::HashSet<String>,
     gallery: Vec<ImageId>,
     detail_meta: (String, String),
     detail_loaded: bool,
@@ -73,6 +75,7 @@ impl Store {
             flatpak_available: command_exists("flatpak"),
             apt_available: command_exists("apt-cache") && command_exists("apt-get"),
             image_cache: std::collections::HashMap::new(),
+            icon_attempted: std::collections::HashSet::new(),
             gallery: Vec::new(),
             detail_meta: (String::new(), String::new()),
             detail_loaded: false,
@@ -277,11 +280,6 @@ impl Store {
             }
             results.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
             results.dedup_by(|a, b| a.id == b.id && a.source == b.source);
-            for app in results.iter().take(3) {
-                if app.source == Source::Flatpak {
-                    let _ = icon_path(&app.id, &app.name);
-                }
-            }
             let status = if errors.is_empty() {
                 format!("{} results", results.len())
             } else {
@@ -290,6 +288,22 @@ impl Store {
             let _ = tx.send(WorkerResult::Search(generation, results, status));
             if let Some(w) = waker {
                 w.wake();
+            }
+        });
+    }
+    fn request_icon(&mut self, app: &AppEntry, waker: Option<Waker>) {
+        let key = icon_key(&app.id).to_string();
+        if self.image_cache.contains_key(&key) || !self.icon_attempted.insert(key.clone()) {
+            return;
+        }
+        let tx = self.tx.clone();
+        let id = app.id.clone();
+        let name = app.name.clone();
+        thread::spawn(move || {
+            let rgba = icon_path(&id, &name).and_then(|path| decode_image(&path, 128));
+            let _ = tx.send(WorkerResult::Icon(key, rgba));
+            if let Some(waker) = waker {
+                waker.wake();
             }
         });
     }
@@ -348,17 +362,6 @@ impl Store {
                     if generation != self.search_generation {
                         continue;
                     }
-                    for app in a.iter() {
-                        let key = icon_key(&app.id).to_string();
-                        if !self.image_cache.contains_key(&key) {
-                            if let Some(path) = icon_path(&app.id, &app.name) {
-                                if let Some(rgba) = decode_image(&path, 128) {
-                                    let image = ctx.add_image(128, 128, rgba);
-                                    self.image_cache.insert(key, image);
-                                }
-                            }
-                        }
-                    }
                     self.apps = a;
                     self.status = status;
                 }
@@ -378,6 +381,12 @@ impl Store {
                     self.status = m.clone();
                     ctx.toast(Some(Icon::Info), m);
                     self.refresh_installed(ctx.waker());
+                }
+                WorkerResult::Icon(key, rgba) => {
+                    if let Some(rgba) = rgba {
+                        let image = ctx.add_image(128, 128, rgba);
+                        self.image_cache.insert(key, image);
+                    }
                 }
             }
         }
@@ -874,22 +883,34 @@ remarkable.",
                             .id("featured-apps")
                             .height(245.0)
                             .show(ui, |ui| {
-                                for app in self.apps.iter() {
+                                for app in self.apps.clone() {
+                                    self.request_icon(&app, waker.clone());
                                     ui.vertical(174.0, |ui| {
                                         if let Some(icon) = self.image_cache.get(icon_key(&app.id))
                                         {
-                                            ui.image(*icon, vec2(76.0, 76.0), 16.0);
+                                            let response = ui.image(*icon, vec2(76.0, 76.0), 16.0);
+                                            if ui
+                                                .interact(response.id, response.rect, Sense::Click)
+                                                .clicked()
+                                            {
+                                                self.selected = Some(app.clone());
+                                            }
                                         } else {
-                                            ui.allocate(vec2(76.0, 76.0));
+                                            let response = ui
+                                                .allocate_response(vec2(76.0, 76.0), Sense::Click);
+                                            if response.clicked() {
+                                                self.selected = Some(app.clone());
+                                            }
                                         }
                                         ui.space(5.0);
-                                        ui.strong(&app.name);
-                                        ui.secondary(&app.summary);
-                                        if ui
-                                            .button(if app.installed { "Details" } else { "Get" })
-                                            .clicked()
-                                        {
+                                        if ui.button(&app.name).clicked() {
                                             self.selected = Some(app.clone());
+                                        }
+                                        ui.secondary(&app.summary);
+                                        if !app.installed
+                                            && ui.add(Button::new("Get").prominent()).clicked()
+                                        {
+                                            self.perform(app.clone(), true, waker.clone());
                                         }
                                     });
                                 }
@@ -937,15 +958,44 @@ remarkable.",
                             |ui, rows| {
                                 for i in rows {
                                     let app = self.apps[i].clone();
+                                    self.request_icon(&app, waker.clone());
                                     ui.horizontal(|ui| {
                                         if let Some(icon) = self.image_cache.get(icon_key(&app.id))
                                         {
-                                            ui.image(*icon, vec2(62.0, 62.0), 14.0);
+                                            let response = ui.image(*icon, vec2(62.0, 62.0), 14.0);
+                                            if ui
+                                                .interact(response.id, response.rect, Sense::Click)
+                                                .clicked()
+                                            {
+                                                self.selected = Some(app.clone());
+                                            }
                                         } else {
-                                            ui.allocate(vec2(62.0, 62.0));
+                                            let response = ui
+                                                .allocate_response(vec2(62.0, 62.0), Sense::Click);
+                                            if response.clicked() {
+                                                self.selected = Some(app.clone());
+                                            }
                                         }
-                                        ui.vertical(340.0, |ui| {
-                                            ui.strong(&app.name);
+                                        ui.vertical(430.0, |ui| {
+                                            ui.horizontal(|ui| {
+                                                if ui.button(&app.name).clicked() {
+                                                    self.selected = Some(app.clone());
+                                                }
+                                                if !app.installed {
+                                                    if ui
+                                                        .add(Button::new("Get").prominent())
+                                                        .clicked()
+                                                    {
+                                                        self.perform(
+                                                            app.clone(),
+                                                            true,
+                                                            waker.clone(),
+                                                        );
+                                                    }
+                                                } else if ui.button("Details").clicked() {
+                                                    self.selected = Some(app.clone());
+                                                }
+                                            });
                                             ui.secondary(&app.summary);
                                             ui.caption(&format!(
                                                 "{}  ·  {}",
@@ -953,16 +1003,6 @@ remarkable.",
                                                 app.id
                                             ));
                                         });
-                                        if ui
-                                            .button(if app.installed {
-                                                "Open details"
-                                            } else {
-                                                "Get"
-                                            })
-                                            .clicked()
-                                        {
-                                            self.selected = Some(app);
-                                        }
                                     });
                                     ui.separator();
                                 }
@@ -1058,6 +1098,7 @@ remarkable.",
         });
 
         if let Some(app) = self.selected.clone() {
+            self.request_icon(&app, waker.clone());
             if !self.detail_loaded {
                 let (developer, version, urls) = app_screenshots(&app);
                 self.detail_meta = (developer, version);
