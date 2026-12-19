@@ -9,6 +9,7 @@ use std::thread;
 enum Page {
     Discover,
     Apps,
+    Installed,
     Updates,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -760,7 +761,7 @@ fn featured() -> Vec<AppEntry> {
 }
 
 fn mac_sidebar_list(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) -> bool {
-    let before = *selected;
+    let mut clicked = false;
     let width = ui.available_width();
     let old_spacing = ui.spacing;
     ui.spacing = 3.0;
@@ -768,6 +769,7 @@ fn mac_sidebar_list(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) -
         let response = ui.allocate_response(vec2(width, 34.0), Sense::Press);
         if response.clicked {
             *selected = index;
+            clicked = true;
         }
         let active = index == *selected;
         let fill = ui.surface.strong_fill_color();
@@ -806,7 +808,7 @@ fn mac_sidebar_list(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) -
         ui.focus_ring(response.id, response.rect, 8.0);
     }
     ui.spacing = old_spacing;
-    before != *selected
+    clicked
 }
 
 impl App for Store {
@@ -861,6 +863,7 @@ impl App for Store {
                 let mut selected = match self.page {
                     Page::Discover => 0,
                     Page::Apps => 1,
+                    Page::Installed => usize::MAX,
                     Page::Updates => 2,
                 };
                 if mac_sidebar_list(ui, &mut selected, &nav) {
@@ -869,19 +872,25 @@ impl App for Store {
                         2 => Page::Updates,
                         _ => Page::Discover,
                     };
+                    self.query.clear();
                     self.selected = None;
                 }
                 ui.space(24.0);
                 ui.separator();
                 ui.space(16.0);
                 ui.caption("LIBRARY");
-                let mut library_selected =
-                    usize::from(self.page == Page::Apps && self.query.is_empty());
+                let mut library_selected = if self.page == Page::Installed {
+                    0
+                } else {
+                    usize::MAX
+                };
                 if mac_sidebar_list(ui, &mut library_selected, &[(Icon::Grid, "Installed")]) {
-                    self.page = Page::Apps;
+                    self.page = Page::Installed;
                     self.query.clear();
-                    self.apps = self.installed.clone();
                     self.selected = None;
+                    if !self.busy && self.installed.is_empty() {
+                        self.refresh_installed(waker.clone());
+                    }
                 }
                 ui.space(24.0);
                 ui.separator();
@@ -910,6 +919,7 @@ impl App for Store {
                         ui.heading(match self.page {
                             Page::Discover => "Discover",
                             Page::Apps => "Explore apps",
+                            Page::Installed => "Installed",
                             Page::Updates => "Updates",
                         });
                     });
@@ -1030,11 +1040,7 @@ remarkable.",
                     }
                     Page::Apps => {
                         ui.horizontal(|ui| {
-                            ui.heading(if self.query.is_empty() {
-                                "Popular apps"
-                            } else {
-                                "Search results"
-                            });
+                            ui.heading("Search results");
                             ui.space(12.0);
                             ui.secondary(&self.status);
                         });
@@ -1099,6 +1105,69 @@ remarkable.",
                                                 app.id
                                             ));
                                         });
+                                    });
+                                    ui.separator();
+                                }
+                            },
+                        );
+                    }
+                    Page::Installed => {
+                        ui.horizontal(|ui| {
+                            ui.heading("Your apps");
+                            ui.space(12.0);
+                            ui.secondary(&format!("{} apps installed", self.installed.len()));
+                            if ui.button("Refresh").clicked() && !self.busy {
+                                self.refresh_installed(waker.clone());
+                            }
+                        });
+                        if self.busy && self.installed.is_empty() {
+                            ui.card(|ui| {
+                                ui.heading("Loading installed apps…");
+                                ui.secondary("Reading applications registered by APT and Flatpak.");
+                            });
+                        } else if self.installed.is_empty() {
+                            ui.card(|ui| {
+                                ui.heading("No installed apps found");
+                                ui.secondary(&self.status);
+                            });
+                        }
+                        ScrollArea::new().id("installed-apps").show_rows(
+                            ui,
+                            94.0,
+                            self.installed.len(),
+                            |ui, rows| {
+                                for i in rows {
+                                    let app = self.installed[i].clone();
+                                    self.request_icon(&app, waker.clone());
+                                    ui.horizontal(|ui| {
+                                        if let Some(icon) = self.image_cache.get(icon_key(&app.id))
+                                        {
+                                            let response = ui.image(*icon, vec2(62.0, 62.0), 14.0);
+                                            if ui
+                                                .interact(response.id, response.rect, Sense::Click)
+                                                .clicked()
+                                            {
+                                                self.selected = Some(app.clone());
+                                            }
+                                        } else {
+                                            let response = ui
+                                                .allocate_response(vec2(62.0, 62.0), Sense::Click);
+                                            if response.clicked() {
+                                                self.selected = Some(app.clone());
+                                            }
+                                        }
+                                        ui.vertical(430.0, |ui| {
+                                            if ui.button(&app.name).clicked() {
+                                                self.selected = Some(app.clone());
+                                            }
+                                            ui.secondary(&app.summary);
+                                            ui.caption(&format!(
+                                                "{}  ·  {}",
+                                                app.source.label(),
+                                                app.id
+                                            ));
+                                        });
+                                        ui.caption("Installed");
                                     });
                                     ui.separator();
                                 }
