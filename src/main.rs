@@ -36,6 +36,12 @@ enum WorkerResult {
     Search(u64, Vec<AppEntry>, String),
     Installed(Vec<AppEntry>, String),
     Action(String),
+    AppAction {
+        message: String,
+        app_id: String,
+        installed: bool,
+        success: bool,
+    },
     Icon(String, Option<Vec<u8>>),
 }
 
@@ -347,8 +353,14 @@ impl Store {
                     }
                 }
             };
+            let success = result.is_ok();
             let msg = result.unwrap_or_else(|e| format!("Operation failed: {e}"));
-            let _ = tx.send(WorkerResult::Action(msg));
+            let _ = tx.send(WorkerResult::AppAction {
+                message: msg,
+                app_id: app.id,
+                installed: install && success,
+                success,
+            });
             if let Some(w) = waker {
                 w.wake();
             }
@@ -380,6 +392,38 @@ impl Store {
                 WorkerResult::Action(m) => {
                     self.status = m.clone();
                     ctx.toast(Some(Icon::Info), m);
+                    self.refresh_installed(ctx.waker());
+                }
+                WorkerResult::AppAction {
+                    message,
+                    app_id,
+                    installed,
+                    success,
+                } => {
+                    self.status = message.clone();
+                    ctx.toast(
+                        Some(if success { Icon::Check } else { Icon::Info }),
+                        message,
+                    );
+                    if success {
+                        if let Some(app) = self.selected.as_mut().filter(|app| app.id == app_id) {
+                            app.installed = installed;
+                        }
+                        for app in self.apps.iter_mut().filter(|app| app.id == app_id) {
+                            app.installed = installed;
+                        }
+                        if installed {
+                            if let Some(app) =
+                                self.apps.iter().find(|app| app.id == app_id).cloned()
+                            {
+                                if !self.installed.iter().any(|entry| entry.id == app_id) {
+                                    self.installed.push(app);
+                                }
+                            }
+                        } else {
+                            self.installed.retain(|app| app.id != app_id);
+                        }
+                    }
                     self.refresh_installed(ctx.waker());
                 }
                 WorkerResult::Icon(key, rgba) => {
@@ -1234,15 +1278,21 @@ remarkable.",
                 ui.space(12.0);
                 ui.horizontal(|ui| {
                     if app.installed {
-                        if ui.add(Button::new("Uninstall")).clicked() {
+                        if ui
+                            .add(Button::new(if self.busy {
+                                "Working…"
+                            } else {
+                                "Uninstall"
+                            }))
+                            .clicked()
+                        {
                             self.perform(app.clone(), false, waker.clone());
-                            self.selected = None;
-                            self.detail_loaded = false;
                         }
-                    } else if ui.add(Button::new("Get").prominent()).clicked() {
-                        self.perform(app.clone(), true, waker.clone());
-                        self.selected = None;
-                        self.detail_loaded = false;
+                    } else {
+                        let label = if self.busy { "Installing…" } else { "Get" };
+                        if ui.add(Button::new(label).prominent()).clicked() {
+                            self.perform(app.clone(), true, waker.clone());
+                        }
                     }
                     if ui.button("Done").clicked() {
                         self.selected = None;
