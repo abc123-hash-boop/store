@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 description = "SbeamOS graphical application store"
 
 [dependencies]
+roxmltree = "0.21.3"
 rust-glass = { git = "https://github.com/MasterKPG/rust-glass", rev = "92ca11a5902f4804cac4dda4d287b0f44c18914d" }
 
 [profile.dev.package."*"]

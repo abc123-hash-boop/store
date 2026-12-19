@@ -33,8 +33,8 @@ struct AppEntry {
     installed: bool,
 }
 enum WorkerResult {
-    Search(u64, Vec<AppEntry>),
-    Installed(Vec<AppEntry>),
+    Search(u64, Vec<AppEntry>, String),
+    Installed(Vec<AppEntry>, String),
     Action(String),
 }
 
@@ -50,8 +50,11 @@ struct Store {
     tx: Sender<WorkerResult>,
     rx: Receiver<WorkerResult>,
     flatpak_available: bool,
-    covers: Vec<ImageId>,
     apt_available: bool,
+    image_cache: std::collections::HashMap<String, ImageId>,
+    gallery: Vec<ImageId>,
+    detail_meta: (String, String),
+    detail_loaded: bool,
 }
 impl Store {
     fn new() -> Self {
@@ -68,8 +71,11 @@ impl Store {
             tx,
             rx,
             flatpak_available: command_exists("flatpak"),
-            covers: Vec::new(),
             apt_available: command_exists("apt-cache") && command_exists("apt-get"),
+            image_cache: std::collections::HashMap::new(),
+            gallery: Vec::new(),
+            detail_meta: (String::new(), String::new()),
+            detail_loaded: false,
         }
     }
     fn refresh_installed(&mut self, waker: Option<Waker>) {
@@ -80,6 +86,7 @@ impl Store {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let mut entries = Vec::new();
+            let mut errors = Vec::new();
             let mut seen = std::collections::HashSet::new();
             let mut desktop_dirs = vec![
                 std::path::PathBuf::from("/usr/share/applications"),
@@ -158,28 +165,39 @@ impl Store {
                 }
             }
             if command_exists("flatpak") {
-                if let Ok(out) = Command::new("flatpak")
+                match Command::new("flatpak")
                     .args(["list", "--app", "--columns=application,name,description"])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
                     .output()
                 {
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        let f: Vec<_> = line.split('\t').collect();
-                        if f.len() >= 2 {
-                            entries.push(AppEntry {
-                                id: f[0].trim().into(),
-                                name: f[1].trim().into(),
-                                summary: f.get(2).unwrap_or(&"").trim().into(),
-                                source: Source::Flatpak,
-                                installed: true,
-                            });
+                    Ok(out) if out.status.success() => {
+                        for line in String::from_utf8_lossy(&out.stdout).lines() {
+                            let f: Vec<_> = line.split('\t').collect();
+                            if f.len() >= 2 {
+                                entries.push(AppEntry {
+                                    id: f[0].trim().into(),
+                                    name: f[1].trim().into(),
+                                    summary: f.get(2).unwrap_or(&"").trim().into(),
+                                    source: Source::Flatpak,
+                                    installed: true,
+                                });
+                            }
                         }
                     }
+                    Ok(out) => errors.push(format!(
+                        "Flatpak installed-app listing failed: {}",
+                        command_error(&out.stderr, "flatpak list failed")
+                    )),
+                    Err(e) => errors.push(format!(
+                        "Flatpak installed-app listing could not start: {e}"
+                    )),
                 }
+            } else {
+                errors.push(
+                    "Flatpak is not installed; Flatpak installed apps cannot be listed".into(),
+                );
             }
             entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-            let _ = tx.send(WorkerResult::Installed(entries));
+            let _ = tx.send(WorkerResult::Installed(entries, errors.join(" | ")));
             if let Some(w) = waker {
                 w.wake();
             }
@@ -199,11 +217,12 @@ impl Store {
         let flatpak = self.flatpak_available;
         thread::spawn(move || {
             let mut results = Vec::new();
-            if command_exists("apt-cache") {
-                if let Ok(out) = Command::new("apt-cache")
-                    .args(["search", "--names-only", &query])
-                    .output()
-                {
+            let mut errors = Vec::new();
+            match Command::new("apt-cache")
+                .args(["search", "--names-only", &query])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
                     for line in String::from_utf8_lossy(&out.stdout).lines().take(50) {
                         if let Some((id, summary)) = line.split_once(" - ") {
                             results.push(AppEntry {
@@ -216,37 +235,59 @@ impl Store {
                         }
                     }
                 }
+                Ok(out) => errors.push(format!(
+                    "APT: {}",
+                    command_error(&out.stderr, "apt-cache search failed")
+                )),
+                Err(e) => errors.push(format!("APT: unable to start apt-cache: {e}")),
             }
-            if flatpak {
-                if let Ok(out) = Command::new("flatpak")
+            if !flatpak {
+                errors.push("Flathub: Flatpak is not installed".into());
+            } else {
+                match Command::new("flatpak")
                     .args([
                         "remote-ls",
                         "--app",
                         "--columns=application,name,description",
                         "flathub",
                     ])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
                     .output()
                 {
-                    let needle = query.to_lowercase();
-                    for line in String::from_utf8_lossy(&out.stdout).lines() {
-                        let f: Vec<_> = line.split('\t').collect();
-                        if f.len() >= 2 && line.to_lowercase().contains(&needle) {
-                            results.push(AppEntry {
-                                id: f[0].trim().into(),
-                                name: f[1].trim().into(),
-                                summary: f.get(2).unwrap_or(&"").trim().into(),
-                                source: Source::Flatpak,
-                                installed: false,
-                            });
+                    Ok(out) if out.status.success() => {
+                        let needle = query.to_lowercase();
+                        for line in String::from_utf8_lossy(&out.stdout).lines() {
+                            let f: Vec<_> = line.split('\t').collect();
+                            if f.len() >= 2 && line.to_lowercase().contains(&needle) {
+                                results.push(AppEntry {
+                                    id: f[0].trim().into(),
+                                    name: f[1].trim().into(),
+                                    summary: f.get(2).unwrap_or(&"").trim().into(),
+                                    source: Source::Flatpak,
+                                    installed: false,
+                                });
+                            }
                         }
                     }
+                    Ok(out) => errors.push(format!(
+                        "Flathub: {}",
+                        command_error(&out.stderr, "remote flathub is missing or unavailable")
+                    )),
+                    Err(e) => errors.push(format!("Flathub: unable to start Flatpak: {e}")),
                 }
             }
             results.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
             results.dedup_by(|a, b| a.id == b.id && a.source == b.source);
-            let _ = tx.send(WorkerResult::Search(generation, results));
+            for app in results.iter().take(3) {
+                if app.source == Source::Flatpak {
+                    let _ = icon_path(&app.id, &app.name);
+                }
+            }
+            let status = if errors.is_empty() {
+                format!("{} results", results.len())
+            } else {
+                format!("{} results · {}", results.len(), errors.join(" | "))
+            };
+            let _ = tx.send(WorkerResult::Search(generation, results, status));
             if let Some(w) = waker {
                 w.wake();
             }
@@ -303,16 +344,35 @@ impl Store {
         while let Ok(result) = self.rx.try_recv() {
             self.busy = false;
             match result {
-                WorkerResult::Search(generation, a) => {
+                WorkerResult::Search(generation, a, status) => {
                     if generation != self.search_generation {
                         continue;
                     }
+                    for app in a.iter().take(20) {
+                        let key = icon_key(&app.id).to_string();
+                        if !self.image_cache.contains_key(&key) {
+                            if let Some(path) = icon_path(&app.id, &app.name) {
+                                if let Some(rgba) = decode_image(&path, 128) {
+                                    let image = ctx.add_image(128, 128, rgba);
+                                    self.image_cache.insert(key, image);
+                                }
+                            }
+                        }
+                    }
                     self.apps = a;
-                    self.status = format!("{} results", self.apps.len());
+                    self.status = status;
                 }
-                WorkerResult::Installed(a) => {
+                WorkerResult::Installed(a, errors) => {
                     self.installed = a;
-                    self.status = format!("{} installed packages detected", self.installed.len());
+                    self.status = if errors.is_empty() {
+                        format!("{} installed packages detected", self.installed.len())
+                    } else {
+                        format!(
+                            "{} installed packages detected · {}",
+                            self.installed.len(),
+                            errors
+                        )
+                    };
                 }
                 WorkerResult::Action(m) => {
                     self.status = m.clone();
@@ -353,9 +413,233 @@ fn run_action(mut c: Command, name: &str, install: bool) -> Result<String, Strin
             .take(5)
             .map(str::to_owned)
             .collect();
-        Err(lines.into_iter().rev().collect::<Vec<_>>().join("\n"))
+        Err(lines.into_iter().rev().collect::<Vec<_>>().join(
+            "
+",
+        ))
     }
 }
+fn command_error(stderr: &[u8], fallback: &str) -> String {
+    let lines: Vec<_> = String::from_utf8_lossy(stderr)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(3)
+        .map(str::to_owned)
+        .collect();
+    if lines.is_empty() {
+        fallback.into()
+    } else {
+        lines.into_iter().rev().collect::<Vec<_>>().join(" · ")
+    }
+}
+fn icon_path(id: &str, name: &str) -> Option<std::path::PathBuf> {
+    let flatpak_id = match id {
+        "firefox" => "org.mozilla.firefox",
+        "blender" => "org.blender.Blender",
+        "vlc" => "org.videolan.VLC",
+        "libreoffice" => "org.libreoffice.LibreOffice",
+        "gimp" => "org.gimp.GIMP",
+        "obs-studio" => "com.obsproject.Studio",
+        other if other.contains('.') => other,
+        _ => "",
+    };
+    if !flatpak_id.is_empty() {
+        let base = std::env::var("XDG_CACHE_HOME")
+            .unwrap_or_else(|_| format!("{}/.cache", std::env::var("HOME").unwrap_or_default()));
+        let dir = std::path::Path::new(&base).join("sbeam-store/icons");
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join(format!("{}.png", flatpak_id.replace('/', "_")));
+        if !file.exists() {
+            let url = format!(
+                "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/{flatpak_id}.png"
+            );
+            let _ = Command::new("curl")
+                .args(["-L", "--fail", "--silent", "--max-time", "8", "-o"])
+                .arg(&file)
+                .arg(url)
+                .output();
+        }
+        if file.is_file() {
+            return Some(file);
+        }
+    }
+    let mut names = vec![id.to_string(), name.to_lowercase().replace(' ', "-")];
+    for dir in ["/usr/share/applications", "/usr/local/share/applications"] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "desktop") {
+                    if let Ok(t) = fs::read_to_string(p) {
+                        if t.to_lowercase().contains(&id.to_lowercase()) {
+                            if let Some(i) = t
+                                .lines()
+                                .find_map(|l| l.strip_prefix("Icon=").map(str::trim))
+                            {
+                                names.insert(0, i.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for n in names {
+        if std::path::Path::new(&n).is_file() {
+            return Some(n.into());
+        }
+        for d in [
+            "/usr/share/icons/hicolor/512x512/apps",
+            "/usr/share/icons/hicolor/256x256/apps",
+            "/usr/share/icons/hicolor/128x128/apps",
+            "/usr/share/icons/hicolor/64x64/apps",
+            "/usr/share/icons/hicolor/scalable/apps",
+            "/usr/share/pixmaps",
+        ] {
+            for ext in ["png", "svg", "xpm"] {
+                let p = std::path::Path::new(d).join(format!("{n}.{ext}"));
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let flatpak_id = match id {
+        "firefox" => "org.mozilla.firefox",
+        "blender" => "org.blender.Blender",
+        "vlc" => "org.videolan.VLC",
+        "libreoffice" => "org.libreoffice.LibreOffice",
+        "gimp" => "org.gimp.GIMP",
+        "obs-studio" => "com.obsproject.Studio",
+        other if other.contains('.') => other,
+        _ => "",
+    };
+    if !flatpak_id.is_empty() {
+        let base = std::env::var("XDG_CACHE_HOME")
+            .unwrap_or_else(|_| format!("{}/.cache", std::env::var("HOME").unwrap_or_default()));
+        let dir = std::path::Path::new(&base).join("sbeam-store/icons");
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join(format!("{}.png", flatpak_id.replace('/', "_")));
+        if !file.exists() {
+            let url = format!(
+                "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/{flatpak_id}.png"
+            );
+            let _ = Command::new("curl")
+                .args(["-L", "--fail", "--silent", "--max-time", "8", "-o"])
+                .arg(&file)
+                .arg(url)
+                .output();
+        }
+        if file.is_file() {
+            return Some(file);
+        }
+    }
+    None
+}
+fn icon_key(id: &str) -> &str {
+    for key in [
+        "firefox",
+        "blender",
+        "vlc",
+        "libreoffice",
+        "gimp",
+        "obs-studio",
+    ] {
+        if id.starts_with(key) {
+            return key;
+        }
+    }
+    id
+}
+
+fn decode_image(path: &std::path::Path, size: u32) -> Option<Vec<u8>> {
+    decode_image_rect(path, size, size)
+}
+fn decode_image_rect(path: &std::path::Path, width: u32, height: u32) -> Option<Vec<u8>> {
+    let out = Command::new("convert")
+        .arg(path)
+        .args([
+            "-auto-orient",
+            "-thumbnail",
+            &format!("{width}x{height}^"),
+            "-gravity",
+            "center",
+            "-extent",
+            &format!("{width}x{height}"),
+            "-background",
+            "none",
+            "-depth",
+            "8",
+            "rgba:-",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() != (width * height * 4) as usize {
+        None
+    } else {
+        Some(out.stdout)
+    }
+}
+fn app_screenshots(app: &AppEntry) -> (String, String, Vec<String>) {
+    let mut developer = String::new();
+    let mut version = String::new();
+    let mut images = Vec::new();
+    for dir in ["/usr/share/metainfo", "/var/cache/swcatalog/xml"] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().is_none_or(|x| x != "xml") {
+                continue;
+            }
+            let Ok(xml) = fs::read_to_string(p) else {
+                continue;
+            };
+            if !xml.to_lowercase().contains(&app.id.to_lowercase())
+                && !xml.to_lowercase().contains(&app.name.to_lowercase())
+            {
+                continue;
+            }
+            let Ok(doc) = roxmltree::Document::parse(&xml) else {
+                continue;
+            };
+            let root = doc.root_element();
+            if developer.is_empty() {
+                developer = root
+                    .descendants()
+                    .find(|n| {
+                        n.has_tag_name("developer_name")
+                            || (n.has_tag_name("name")
+                                && n.parent().is_some_and(|p| p.has_tag_name("developer")))
+                    })
+                    .and_then(|n| n.text())
+                    .unwrap_or("")
+                    .into();
+            }
+            if version.is_empty() {
+                version = root
+                    .descendants()
+                    .find(|n| n.has_tag_name("release"))
+                    .and_then(|n| n.attribute("version"))
+                    .unwrap_or("")
+                    .into();
+            }
+            for n in root.descendants().filter(|n| n.has_tag_name("image")) {
+                if let Some(u) = n.text() {
+                    if u.starts_with("https://") {
+                        images.push(u.into());
+                    }
+                }
+            }
+            if !images.is_empty() {
+                break;
+            }
+        }
+    }
+    (developer, version, images)
+}
+
 fn featured() -> Vec<AppEntry> {
     [
         ("Firefox", "Fast, private web browsing", "firefox"),
@@ -387,39 +671,14 @@ fn featured() -> Vec<AppEntry> {
 impl App for Store {
     fn setup(&mut self, ctx: &mut Context) {
         self.refresh_installed(ctx.waker());
-        self.covers = (0..12)
-            .map(|i| {
-                let size = 320u32;
-                let mut pixels = Vec::with_capacity((size * size * 4) as usize);
-                let palettes = [
-                    ([0.18, 0.36, 0.78], [0.50, 0.76, 0.98]),
-                    ([0.94, 0.42, 0.18], [0.98, 0.72, 0.30]),
-                    ([0.20, 0.55, 0.46], [0.60, 0.82, 0.63]),
-                    ([0.38, 0.28, 0.72], [0.78, 0.52, 0.78]),
-                    ([0.10, 0.48, 0.72], [0.32, 0.78, 0.82]),
-                    ([0.72, 0.25, 0.38], [0.96, 0.62, 0.52]),
-                ];
-                let (a, b) = palettes[i % palettes.len()];
-                for y in 0..size {
-                    for x in 0..size {
-                        let nx = x as f32 / size as f32;
-                        let ny = y as f32 / size as f32;
-                        let wave = ((nx * 7.0 + ny * 4.0 + i as f32).sin() * 0.5 + 0.5) * 0.28;
-                        let glow = (1.0
-                            - (((nx - 0.68).powi(2) + (ny - 0.28).powi(2)).sqrt() * 1.45))
-                            .clamp(0.0, 1.0)
-                            * 0.28;
-                        for c in 0..3 {
-                            let v = (a[c] * (1.0 - ny) + b[c] * ny + wave * 0.18 + glow * 0.22)
-                                .clamp(0.0, 1.0);
-                            pixels.push((v * 255.0) as u8);
-                        }
-                        pixels.push(255);
-                    }
+        for app in featured() {
+            if let Some(path) = icon_path(&app.id, &app.name) {
+                if let Some(rgba) = decode_image(&path, 256) {
+                    let image = ctx.add_image(256, 256, rgba);
+                    self.image_cache.insert(app.id.clone(), image);
                 }
-                ctx.add_image(size, size, pixels)
-            })
-            .collect();
+            }
+        }
     }
 
     fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
@@ -504,10 +763,17 @@ impl App for Store {
                 ui.horizontal(|ui| {
                     ui.vertical(360.0, |ui| {
                         ui.caption("SBEAMOS APP MARKETPLACE");
-                        ui.heading(match self.page { Page::Discover => "Discover", Page::Apps => "Explore apps", Page::Updates => "Updates" });
+                        ui.heading(match self.page {
+                            Page::Discover => "Discover",
+                            Page::Apps => "Explore apps",
+                            Page::Updates => "Updates",
+                        });
                     });
                     ui.space(16.0);
-                    if ui.search_field(&mut self.query, "Search apps, tools and more").changed() {
+                    if ui
+                        .search_field(&mut self.query, "Search apps, tools and more")
+                        .changed()
+                    {
                         if self.query.len() >= 2 {
                             self.page = Page::Apps;
                             self.search(waker.clone());
@@ -521,16 +787,40 @@ impl App for Store {
                 match self.page {
                     Page::Discover => {
                         let hero = ui.allocate(vec2(ui.available_width(), 185.0));
-                        let eyebrow = ui.layout_text("FEATURED COLLECTION  ·  CREATIVE TOOLS", &TextStyle::new(12.0).weight(Weight::Semibold));
-                        let headline = ui.layout_text("Make something\nremarkable.", &TextStyle::new(31.0).weight(Weight::Bold));
-                        let desc = ui.layout_text("Powerful tools for ideas that deserve to be seen.", &TextStyle::new(15.0));
+                        let eyebrow = ui.layout_text(
+                            "FEATURED COLLECTION  ·  CREATIVE TOOLS",
+                            &TextStyle::new(12.0).weight(Weight::Semibold),
+                        );
+                        let headline = ui.layout_text(
+                            "Make something
+remarkable.",
+                            &TextStyle::new(31.0).weight(Weight::Bold),
+                        );
+                        let desc = ui.layout_text(
+                            "Powerful tools for ideas that deserve to be seen.",
+                            &TextStyle::new(15.0),
+                        );
                         let mut p = ui.painter();
-                        p.shadow(hero.translate(vec2(0.0, 6.0)), 26.0, 22.0, Color::black(0.10));
-                        p.gradient(hero, 24.0, Color::hex(0x182B55), Color::hex(0x527CB8), vec2(1.0, 0.55));
+                        p.shadow(
+                            hero.translate(vec2(0.0, 6.0)),
+                            26.0,
+                            22.0,
+                            Color::black(0.10),
+                        );
+                        p.gradient(
+                            hero,
+                            24.0,
+                            Color::hex(0x182B55),
+                            Color::hex(0x527CB8),
+                            vec2(1.0, 0.55),
+                        );
                         p.text(hero.min + vec2(28.0, 27.0), &eyebrow, Color::hex(0xD7E5FF));
                         p.text(hero.min + vec2(28.0, 57.0), &headline, Color::WHITE);
                         p.text(hero.min + vec2(28.0, 151.0), &desc, Color::hex(0xE1E9F7));
-                        if ui.add(Button::new("Explore creative apps").prominent()).clicked() {
+                        if ui
+                            .add(Button::new("Explore creative apps").prominent())
+                            .clicked()
+                        {
                             self.query = "blender".into();
                             self.page = Page::Apps;
                             self.search(waker.clone());
@@ -541,24 +831,39 @@ impl App for Store {
                             ui.space(12.0);
                             ui.secondary("A few essentials to get you started");
                         });
-                        ScrollArea::horizontal().id("featured-apps").height(205.0).show(ui, |ui| {
-                            for (i, app) in featured().iter().enumerate() {
-                                ui.vertical(174.0, |ui| {
-                                    let cover = self.covers.get(i % self.covers.len().max(1)).copied().unwrap_or_default();
-                                    ui.image(cover, vec2(148.0, 94.0), 18.0);
-                                    ui.space(5.0);
-                                    ui.strong(&app.name);
-                                    ui.secondary(&app.summary);
-                                    if ui.button(if app.installed { "Details" } else { "Get" }).clicked() {
-                                        self.selected = Some(app.clone());
-                                    }
-                                });
-                            }
-                        });
+                        ScrollArea::horizontal()
+                            .id("featured-apps")
+                            .height(245.0)
+                            .show(ui, |ui| {
+                                for app in self.apps.iter() {
+                                    ui.vertical(174.0, |ui| {
+                                        if let Some(icon) = self.image_cache.get(icon_key(&app.id))
+                                        {
+                                            ui.image(*icon, vec2(76.0, 76.0), 16.0);
+                                        } else {
+                                            ui.allocate(vec2(76.0, 76.0));
+                                        }
+                                        ui.space(5.0);
+                                        ui.strong(&app.name);
+                                        ui.secondary(&app.summary);
+                                        if ui
+                                            .button(if app.installed { "Details" } else { "Get" })
+                                            .clicked()
+                                        {
+                                            self.selected = Some(app.clone());
+                                        }
+                                    });
+                                }
+                            });
                         ui.space(8.0);
                         ui.heading("Explore categories");
                         ui.horizontal(|ui| {
-                            for (label, query) in [("Creativity", "blender"), ("Productivity", "libreoffice"), ("Video", "vlc"), ("Development", "git")] {
+                            for (label, query) in [
+                                ("Creativity", "blender"),
+                                ("Productivity", "libreoffice"),
+                                ("Video", "vlc"),
+                                ("Development", "git"),
+                            ] {
                                 if ui.button(label).clicked() {
                                     self.query = query.into();
                                     self.page = Page::Apps;
@@ -569,52 +874,107 @@ impl App for Store {
                     }
                     Page::Apps => {
                         ui.horizontal(|ui| {
-                            ui.heading(if self.query.is_empty() { "Popular apps" } else { "Search results" });
+                            ui.heading(if self.query.is_empty() {
+                                "Popular apps"
+                            } else {
+                                "Search results"
+                            });
                             ui.space(12.0);
                             ui.secondary(&self.status);
                         });
-                        if self.busy { ui.label("Searching software sources…"); }
+                        if self.busy {
+                            ui.label("Searching software sources…");
+                        }
                         if self.apps.is_empty() && !self.busy {
                             ui.card(|ui| {
                                 ui.heading("No apps found");
-                                ui.secondary("Try another search, or check that your software sources are available.");
+                                ui.secondary(&self.status);
                             });
                         }
-                        ScrollArea::new().id("app-results").show_rows(ui, 94.0, self.apps.len(), |ui, rows| {
-                            for i in rows {
-                                let app = self.apps[i].clone();
-                                ui.horizontal(|ui| {
-                                    let cover = self.covers.get(i % self.covers.len().max(1)).copied().unwrap_or_default();
-                                    ui.image(cover, vec2(62.0, 62.0), 14.0);
-                                    ui.vertical(340.0, |ui| {
-                                        ui.strong(&app.name);
-                                        ui.secondary(&app.summary);
-                                        ui.caption(&format!("{}  ·  {}", app.source.label(), app.id));
+                        ScrollArea::new().id("app-results").show_rows(
+                            ui,
+                            94.0,
+                            self.apps.len(),
+                            |ui, rows| {
+                                for i in rows {
+                                    let app = self.apps[i].clone();
+                                    ui.horizontal(|ui| {
+                                        if let Some(icon) = self.image_cache.get(icon_key(&app.id))
+                                        {
+                                            ui.image(*icon, vec2(62.0, 62.0), 14.0);
+                                        } else {
+                                            ui.allocate(vec2(62.0, 62.0));
+                                        }
+                                        ui.vertical(340.0, |ui| {
+                                            ui.strong(&app.name);
+                                            ui.secondary(&app.summary);
+                                            ui.caption(&format!(
+                                                "{}  ·  {}",
+                                                app.source.label(),
+                                                app.id
+                                            ));
+                                        });
+                                        if ui
+                                            .button(if app.installed {
+                                                "Open details"
+                                            } else {
+                                                "Get"
+                                            })
+                                            .clicked()
+                                        {
+                                            self.selected = Some(app);
+                                        }
                                     });
-                                    if ui.button(if app.installed { "Open details" } else { "Get" }).clicked() {
-                                        self.selected = Some(app);
-                                    }
-                                });
-                                ui.separator();
-                            }
-                        });
+                                    ui.separator();
+                                }
+                            },
+                        );
                     }
                     Page::Updates => {
                         ui.heading("Keep everything up to date");
                         ui.secondary("Updates from your system and app repositories.");
                         ui.card(|ui| {
                             ui.strong("System packages");
-                            ui.secondary("Check for updates from your configured APT repositories.");
-                            if ui.add(Button::new("Check for updates").prominent()).clicked() {
+                            ui.secondary(
+                                "Check for updates from your configured APT repositories.",
+                            );
+                            if ui
+                                .add(Button::new("Check for updates").prominent())
+                                .clicked()
+                            {
                                 let tx = self.tx.clone();
                                 let wk = waker.clone();
                                 self.busy = true;
                                 thread::spawn(move || {
-                                    let msg = Command::new("apt").args(["list", "--upgradable"]).output()
-                                        .map(|o| format!("{} package updates available", String::from_utf8_lossy(&o.stdout).lines().skip(1).count()))
-                                        .unwrap_or_else(|e| format!("Could not check updates: {e}"));
+                                    let msg = Command::new("apt")
+                                        .args(["list", "--upgradable"])
+                                        .output()
+                                        .map(|o| {
+                                            if o.status.success() {
+                                                format!(
+                                                    "{} package updates available",
+                                                    String::from_utf8_lossy(&o.stdout)
+                                                        .lines()
+                                                        .skip(1)
+                                                        .count()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "APT update check failed: {}",
+                                                    command_error(
+                                                        &o.stderr,
+                                                        "apt list --upgradable failed"
+                                                    )
+                                                )
+                                            }
+                                        })
+                                        .unwrap_or_else(|e| {
+                                            format!("Could not check updates: {e}")
+                                        });
                                     let _ = tx.send(WorkerResult::Action(msg));
-                                    if let Some(w) = wk { w.wake(); }
+                                    if let Some(w) = wk {
+                                        w.wake();
+                                    }
                                 });
                             }
                         });
@@ -622,19 +982,34 @@ impl App for Store {
                             ui.strong("Flatpak applications");
                             ui.secondary("Update apps installed from Flathub.");
                             if self.flatpak_available {
-                                if ui.add(Button::new("Update all Flatpaks").prominent()).clicked() {
+                                if ui
+                                    .add(Button::new("Update all Flatpaks").prominent())
+                                    .clicked()
+                                {
                                     let tx = self.tx.clone();
                                     let wk = waker.clone();
                                     self.busy = true;
                                     thread::spawn(move || {
-                                        let msg = Command::new("flatpak").args(["update", "--user", "-y"]).output()
-                                            .map(|o| if o.status.success() { "Flatpak apps updated.".into() } else { String::from_utf8_lossy(&o.stderr).into_owned() })
+                                        let msg = Command::new("flatpak")
+                                            .args(["update", "--user", "-y"])
+                                            .output()
+                                            .map(|o| {
+                                                if o.status.success() {
+                                                    "Flatpak apps updated.".into()
+                                                } else {
+                                                    String::from_utf8_lossy(&o.stderr).into_owned()
+                                                }
+                                            })
                                             .unwrap_or_else(|e| e.to_string());
                                         let _ = tx.send(WorkerResult::Action(msg));
-                                        if let Some(w) = wk { w.wake(); }
+                                        if let Some(w) = wk {
+                                            w.wake();
+                                        }
                                     });
                                 }
-                            } else { ui.secondary("Flatpak is not installed on this system."); }
+                            } else {
+                                ui.secondary("Flatpak is not installed on this system.");
+                            }
                         });
                     }
                 }
@@ -644,15 +1019,64 @@ impl App for Store {
         });
 
         if let Some(app) = self.selected.clone() {
+            if !self.detail_loaded {
+                let (developer, version, urls) = app_screenshots(&app);
+                self.detail_meta = (developer, version);
+                if !self.image_cache.contains_key(&app.id) {
+                    if let Some(path) = icon_path(&app.id, &app.name) {
+                        if let Some(rgba) = decode_image(&path, 256) {
+                            let img = ctx.add_image(256, 256, rgba);
+                            self.image_cache.insert(app.id.clone(), img);
+                        }
+                    }
+                }
+                self.gallery.clear();
+                let cache =
+                    std::path::PathBuf::from(std::env::var("XDG_CACHE_HOME").unwrap_or_else(
+                        |_| format!("{}/.cache", std::env::var("HOME").unwrap_or_default()),
+                    ))
+                    .join("sbeam-store/screenshots");
+                let _ = fs::create_dir_all(&cache);
+                for (i, url) in urls.iter().take(4).enumerate() {
+                    let file = cache.join(format!("{}-{i}.jpg", app.id.replace('/', "_")));
+                    if !file.exists() {
+                        let _ = Command::new("curl")
+                            .args([
+                                "-L",
+                                "--fail",
+                                "--silent",
+                                "--show-error",
+                                "--max-time",
+                                "12",
+                                "-o",
+                            ])
+                            .arg(&file)
+                            .arg(url)
+                            .output();
+                    }
+                    if let Some(rgba) = decode_image_rect(&file, 720, 405) {
+                        self.gallery.push(ctx.add_image(720, 405, rgba));
+                    }
+                }
+                self.detail_loaded = true;
+            }
+            let icon = self.image_cache.get(icon_key(&app.id)).copied();
             let mut open = true;
-            sheet(ctx, Id::new("app-detail"), &mut open, 520.0, 410.0, |ui| {
-                let cover = self.covers.first().copied().unwrap_or_default();
+            sheet(ctx, Id::new("app-detail"), &mut open, 560.0, 520.0, |ui| {
                 ui.horizontal(|ui| {
-                    ui.image(cover, vec2(112.0, 112.0), 22.0);
-                    ui.vertical(300.0, |ui| {
+                    if let Some(icon) = icon {
+                        ui.image(icon, vec2(112.0, 112.0), 22.0);
+                    }
+                    ui.vertical(340.0, |ui| {
                         ui.heading(&app.name);
                         ui.secondary(&app.summary);
                         ui.caption(&format!("{} · {}", app.source.label(), app.id));
+                        if !self.detail_meta.0.is_empty() {
+                            ui.caption(&format!("Developer: {}", self.detail_meta.0));
+                        }
+                        if !self.detail_meta.1.is_empty() {
+                            ui.caption(&format!("Version: {}", self.detail_meta.1));
+                        }
                     });
                 });
                 ui.separator();
@@ -660,24 +1084,43 @@ impl App for Store {
                 ui.label(
                     "Discover, install and manage software from your configured repositories.",
                 );
+                if !self.gallery.is_empty() {
+                    ui.heading("Screenshots");
+                    ScrollArea::horizontal()
+                        .id("detail-gallery")
+                        .height(190.0)
+                        .show(ui, |ui| {
+                            for image in self.gallery.iter().copied() {
+                                ui.image(image, vec2(320.0, 180.0), 12.0);
+                            }
+                        });
+                } else {
+                    ui.secondary(
+                        "No screenshots are published in the available AppStream metadata.",
+                    );
+                }
                 ui.space(12.0);
                 ui.horizontal(|ui| {
                     if app.installed {
                         if ui.add(Button::new("Uninstall")).clicked() {
                             self.perform(app.clone(), false, waker.clone());
                             self.selected = None;
+                            self.detail_loaded = false;
                         }
                     } else if ui.add(Button::new("Get").prominent()).clicked() {
                         self.perform(app.clone(), true, waker.clone());
                         self.selected = None;
+                        self.detail_loaded = false;
                     }
                     if ui.button("Done").clicked() {
                         self.selected = None;
+                        self.detail_loaded = false;
                     }
                 });
             });
             if !open {
                 self.selected = None;
+                self.detail_loaded = false;
             }
         }
     }
@@ -693,4 +1136,32 @@ fn main() -> Result<(), String> {
         },
         Store::new(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_error;
+
+    #[test]
+    fn command_error_uses_fallback_for_empty_stderr() {
+        assert_eq!(
+            command_error(b"", "source unavailable"),
+            "source unavailable"
+        );
+    }
+
+    #[test]
+    fn command_error_keeps_the_last_three_diagnostic_lines() {
+        assert_eq!(
+            command_error(
+                b"one
+two
+three
+four
+",
+                "fallback"
+            ),
+            "two · three · four"
+        );
+    }
 }

@@ -10,7 +10,7 @@ fi
 [[ -x "$BIN" ]] || { echo "Build first: cargo build --release" >&2; exit 1; }
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get install --yes --no-install-recommends pkexec polkitd flatpak libxkbcommon-x11-0 libvulkan1
+apt-get install --yes --no-install-recommends pkexec polkitd flatpak libxkbcommon-x11-0 libvulkan1 imagemagick curl
 
 # The remote is system-wide and can be used for per-user Flatpak installs.
 flatpak remote-add --system --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo || \
