@@ -425,6 +425,7 @@ impl App for Store {
                     .changed()
                 {
                     if self.query.len() >= 2 {
+                        self.page = Page::Apps;
                         self.search(waker.clone());
                     } else if self.query.is_empty() {
                         self.apps = featured();
@@ -499,8 +500,8 @@ impl App for Store {
                         if self.busy {
                             ui.label("Working…");
                         }
-                        if self.apps.is_empty() {
-                            ui.secondary("No matching applications. Try another search.");
+                        if self.apps.is_empty() && !self.busy {
+                            ui.secondary("No matching applications. Check your software sources and try again.");
                         }
                         ScrollArea::new().id("app-results").show_rows(
                             ui,
