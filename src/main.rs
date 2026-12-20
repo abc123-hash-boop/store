@@ -37,6 +37,7 @@ enum WorkerResult {
     Search(u64, Vec<AppEntry>, String),
     Installed(Vec<AppEntry>, String),
     Action(String),
+    ActionProgress(String),
     AppAction {
         message: String,
         app_id: String,
@@ -332,9 +333,10 @@ impl Store {
                         command
                             .arg(if install { "install" } else { "remove" })
                             .arg("-y")
+                            .arg("--show-progress")
                             .arg("--")
                             .arg(&app.id);
-                        run_action(command, &app.name, install)
+                        run_action(command, &app.name, install, tx.clone(), waker.clone())
                     }
                     Err(error) => Err(error),
                 },
@@ -348,7 +350,7 @@ impl Store {
                         } else {
                             c.args(["uninstall", "--user", "-y", &app.id]);
                         }
-                        run_action(c, &app.name, install)
+                        run_action(c, &app.name, install, tx.clone(), waker.clone())
                     }
                 }
             };
@@ -392,6 +394,10 @@ impl Store {
                     self.status = m.clone();
                     ctx.toast(Some(Icon::Info), m);
                     self.refresh_installed(ctx.waker());
+                }
+                WorkerResult::ActionProgress(message) => {
+                    self.busy = true;
+                    self.status = message;
                 }
                 WorkerResult::AppAction {
                     message,
@@ -464,28 +470,106 @@ fn is_dpkg_installed(p: &str) -> bool {
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("install ok installed"))
 }
-fn run_action(mut c: Command, name: &str, install: bool) -> Result<String, String> {
-    let o = c
+fn run_action(
+    mut command: Command,
+    name: &str,
+    install: bool,
+    tx: Sender<WorkerResult>,
+    waker: Option<Waker>,
+) -> Result<String, String> {
+    use std::io::{BufRead, BufReader};
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| e.to_string())?;
-    if o.status.success() {
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let stdout_tx = line_tx.clone();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let line = line.trim().to_owned();
+            if !line.is_empty() {
+                let _ = stdout_tx.send(line);
+            }
+        }
+    });
+    let stderr_tx = line_tx.clone();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let line = line.trim().to_owned();
+            if !line.is_empty() {
+                let _ = stderr_tx.send(line);
+            }
+        }
+    });
+    drop(line_tx);
+    let mut diagnostics = Vec::new();
+    loop {
+        match line_rx.recv_timeout(std::time::Duration::from_millis(120)) {
+            Ok(line) => {
+                if diagnostics.len() == 12 {
+                    diagnostics.remove(0);
+                }
+                diagnostics.push(line.clone());
+                let short = if line.chars().count() > 100 {
+                    format!("{}…", line.chars().take(100).collect::<String>())
+                } else {
+                    line
+                };
+                let _ = tx.send(WorkerResult::ActionProgress(format!(
+                    "{} {} · {}",
+                    if install { "Installing" } else { "Removing" },
+                    name,
+                    short
+                )));
+                if let Some(waker) = &waker {
+                    waker.wake();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                    if status.success() {
+                        return Ok(format!(
+                            "{} {name} successfully.",
+                            if install { "Installed" } else { "Removed" }
+                        ));
+                    }
+                    return Err(if diagnostics.is_empty() {
+                        "Package manager exited unsuccessfully.".into()
+                    } else {
+                        diagnostics
+                            .into_iter()
+                            .rev()
+                            .take(5)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let status = child.wait().map_err(|error| error.to_string())?;
+    if status.success() {
         Ok(format!(
             "{} {name} successfully.",
             if install { "Installed" } else { "Removed" }
         ))
     } else {
-        let lines: Vec<_> = String::from_utf8_lossy(&o.stderr)
-            .lines()
+        Err(diagnostics
+            .into_iter()
             .rev()
             .take(5)
-            .map(str::to_owned)
-            .collect();
-        Err(lines.into_iter().rev().collect::<Vec<_>>().join(
-            "
-",
-        ))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 }
 fn command_error(stderr: &[u8], fallback: &str) -> String {
