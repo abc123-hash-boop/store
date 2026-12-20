@@ -181,7 +181,12 @@ impl Store {
             }
             if command_exists("flatpak") {
                 match Command::new("flatpak")
-                    .args(["list", "--app", "--columns=application,name,description"])
+                    .args([
+                        "list",
+                        "--system",
+                        "--app",
+                        "--columns=application,name,description",
+                    ])
                     .output()
                 {
                     Ok(out) if out.status.success() => {
@@ -371,28 +376,32 @@ impl Store {
                                 w.wake();
                             }
                         }
-                        let mut c = Command::new("flatpak");
-                        if install {
-                            c.args([
-                                "install",
-                                "--user",
-                                "--assumeyes",
-                                "--noninteractive",
-                                "--verbose",
-                                "flathub",
-                                &app.id,
-                            ]);
-                        } else {
-                            c.args([
-                                "uninstall",
-                                "--user",
-                                "--assumeyes",
-                                "--noninteractive",
-                                "--verbose",
-                                &app.id,
-                            ]);
+                        match administrator_command("flatpak") {
+                            Ok(mut c) => {
+                                if install {
+                                    c.args([
+                                        "install",
+                                        "--system",
+                                        "--assumeyes",
+                                        "--noninteractive",
+                                        "--verbose",
+                                        "flathub",
+                                        &app.id,
+                                    ]);
+                                } else {
+                                    c.args([
+                                        "uninstall",
+                                        "--system",
+                                        "--assumeyes",
+                                        "--noninteractive",
+                                        "--verbose",
+                                        &app.id,
+                                    ]);
+                                }
+                                run_action(c, &app.name, install, tx.clone(), waker.clone())
+                            }
+                            Err(error) => Err(error),
                         }
-                        run_action(c, &app.name, install, tx.clone(), waker.clone())
                     }
                 }
             };
@@ -589,7 +598,7 @@ fn apt_storage_estimate(package: &str, install: bool) -> String {
 fn flatpak_storage_estimate(app_id: &str) -> String {
     let output = Command::new("flatpak")
         .env("LC_ALL", "C")
-        .args(["remote-info", "--user", "flathub", app_id])
+        .args(["remote-info", "--system", "flathub", app_id])
         .output();
     let Ok(output) = output else {
         return "Flatpak size estimate unavailable".into();
@@ -1595,17 +1604,32 @@ remarkable.",
                                     let wk = waker.clone();
                                     self.busy = true;
                                     thread::spawn(move || {
-                                        let msg = Command::new("flatpak")
-                                            .args(["update", "--user", "-y"])
-                                            .output()
-                                            .map(|o| {
-                                                if o.status.success() {
-                                                    "Flatpak apps updated.".into()
-                                                } else {
-                                                    String::from_utf8_lossy(&o.stderr).into_owned()
-                                                }
-                                            })
-                                            .unwrap_or_else(|e| e.to_string());
+                                        let msg = match administrator_command("flatpak") {
+                                            Ok(mut command) => {
+                                                command.args([
+                                                    "update",
+                                                    "--system",
+                                                    "--assumeyes",
+                                                    "--noninteractive",
+                                                    "--verbose",
+                                                ]);
+                                                command
+                                                    .output()
+                                                    .map(|o| {
+                                                        if o.status.success() {
+                                                            "System-wide Flatpak apps updated."
+                                                                .into()
+                                                        } else {
+                                                            command_error(
+                                                                &o.stderr,
+                                                                "Flatpak update failed",
+                                                            )
+                                                        }
+                                                    })
+                                                    .unwrap_or_else(|e| e.to_string())
+                                            }
+                                            Err(error) => error,
+                                        };
                                         let _ = tx.send(WorkerResult::Action(msg));
                                         if let Some(w) = wk {
                                             w.wake();

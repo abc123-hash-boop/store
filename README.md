@@ -10,7 +10,7 @@ SbeamOS native application store, built in Rust with rust-glass.
 - Installed desktop application inventory from `.desktop` entries and dpkg ownership, plus installed Flatpak apps.
 - Application detail sheet with real app icon, package/source information, AppStream version/developer metadata when published, and a horizontally browsable screenshot gallery.
 - Screenshot URLs are read from installed AppStream metadata and cached under `$XDG_CACHE_HOME/sbeam-store/screenshots` (or `~/.cache/sbeam-store/screenshots`). Icons are cached under `$XDG_CACHE_HOME/sbeam-store/icons`.
-- APT install/remove and per-user Flatpak install/uninstall actions.
+- APT install/remove and system-wide Flatpak install/uninstall actions.
 - Background package workers keep long-running operations off the UI thread.
 - APT elevation through PolicyKit (`pkexec`); the app itself never runs as root.
 
@@ -35,13 +35,13 @@ The installer adds the runtime dependencies (pkexec, polkitd, Flatpak, Vulkan lo
 
 ## Package sources
 
-APT uses the system's configured repositories and local package indexes. Flatpak uses the Flathub remote and installs apps into the current user's Flatpak installation. Sbeam Store does not maintain a separate package repository or invent a package format.
+APT uses the system's configured repositories and local package indexes. Flatpak uses the Flathub remote and installs apps into the system installation shared by all users. Sbeam Store does not maintain a separate package repository or invent a package format.
 
 ## Security and limitations
 
 - Package identifiers are passed as process arguments, never interpolated into shell commands.
 - APT package changes automatically request administrator authorization for non-root users. A working desktop PolicyKit authentication agent is required; when already root, commands run directly.
-- Flatpak installs are user-scoped; system-wide Flatpak administration is not exposed.
+- Flatpak installs, removals, inventory and updates target the system installation and request administrator authorization through PolicyKit. User-scoped Flatpak installations are not managed.
 - AppStream metadata and screenshots are only available when the relevant metadata is installed or published by a configured source. Apps without published screenshots show an explicit unavailable state.
 - Ratings and editorial reviews are not fabricated; they are not displayed unless a trusted metadata source is integrated.
 - APT installs simulate dependency resolution before changing the system, estimate archive download size and additional installed size from package metadata, and show live package-manager progress in the app detail sheet. APT resolves dependencies automatically and uses --fix-broken to repair dependency state during install.
