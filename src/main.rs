@@ -1653,7 +1653,11 @@ remarkable.",
                     ui.caption(&format!("Estimated storage: {estimate}"));
                 }
                 if self.busy {
-                    ui.add(ProgressBar::new(self.progress));
+                    if self.progress > 0.0 {
+                        ui.add(ProgressBar::new(self.progress));
+                    } else {
+                        ui.spinner();
+                    }
                     ui.caption(&self.status);
                     ui.space(8.0);
                 }
