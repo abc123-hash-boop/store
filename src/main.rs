@@ -224,6 +224,10 @@ impl Store {
         });
     }
     fn search(&mut self, waker: Option<Waker>) {
+        // Never overlap repository searches with package-manager transactions.
+        if self.busy {
+            return;
+        }
         let query = self.query.trim().to_string();
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
@@ -420,12 +424,15 @@ impl Store {
     }
     fn poll(&mut self, ctx: &mut Context) {
         while let Ok(result) = self.rx.try_recv() {
-            self.busy = false;
+            if matches!(&result, WorkerResult::Search(generation, ..) if *generation != self.search_generation)
+            {
+                continue;
+            }
+            if completes_operation(&result) {
+                self.busy = false;
+            }
             match result {
-                WorkerResult::Search(generation, a, status) => {
-                    if generation != self.search_generation {
-                        continue;
-                    }
+                WorkerResult::Search(_generation, a, status) => {
                     self.apps = a;
                     self.status = status;
                 }
@@ -496,6 +503,16 @@ impl Store {
         }
     }
 }
+fn completes_operation(result: &WorkerResult) -> bool {
+    matches!(
+        result,
+        WorkerResult::Search(..)
+            | WorkerResult::Installed(..)
+            | WorkerResult::Action(..)
+            | WorkerResult::AppAction { .. }
+    )
+}
+
 fn administrator_command(program: &str) -> Result<Command, String> {
     let uid = Command::new("id")
         .arg("-u")
@@ -1788,8 +1805,23 @@ fn main() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_error, desktop_entry_icon};
+    use super::{WorkerResult, command_error, completes_operation, desktop_entry_icon};
     use std::path::Path;
+
+    #[test]
+    fn icon_and_progress_messages_do_not_finish_an_install_transaction() {
+        assert!(!completes_operation(&WorkerResult::Icon(
+            "app".into(),
+            None
+        )));
+        assert!(!completes_operation(&WorkerResult::ActionProgress(
+            "Installing".into(),
+            0.5
+        )));
+        assert!(completes_operation(&WorkerResult::Action(
+            "finished".into()
+        )));
+    }
 
     #[test]
     fn command_error_uses_fallback_for_empty_stderr() {
