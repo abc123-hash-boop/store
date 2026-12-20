@@ -361,11 +361,36 @@ impl Store {
                     if !command_exists("flatpak") {
                         Err("Flatpak is not installed.".into())
                     } else {
+                        if install {
+                            let estimate = flatpak_storage_estimate(&app.id);
+                            let _ = tx.send(WorkerResult::ActionProgress(
+                                format!("Dependency check complete · {estimate}"),
+                                0.0,
+                            ));
+                            if let Some(w) = &waker {
+                                w.wake();
+                            }
+                        }
                         let mut c = Command::new("flatpak");
                         if install {
-                            c.args(["install", "--user", "-y", "flathub", &app.id]);
+                            c.args([
+                                "install",
+                                "--user",
+                                "--assumeyes",
+                                "--noninteractive",
+                                "--verbose",
+                                "flathub",
+                                &app.id,
+                            ]);
                         } else {
-                            c.args(["uninstall", "--user", "-y", &app.id]);
+                            c.args([
+                                "uninstall",
+                                "--user",
+                                "--assumeyes",
+                                "--noninteractive",
+                                "--verbose",
+                                &app.id,
+                            ]);
                         }
                         run_action(c, &app.name, install, tx.clone(), waker.clone())
                     }
@@ -559,6 +584,38 @@ fn apt_storage_estimate(package: &str, install: bool) -> String {
         human_bytes(download_bytes),
         human_bytes(installed_kib.saturating_mul(1024))
     )
+}
+
+fn flatpak_storage_estimate(app_id: &str) -> String {
+    let output = Command::new("flatpak")
+        .env("LC_ALL", "C")
+        .args(["remote-info", "--user", "flathub", app_id])
+        .output();
+    let Ok(output) = output else {
+        return "Flatpak size estimate unavailable".into();
+    };
+    if !output.status.success() {
+        return "Flatpak size estimate unavailable (remote metadata could not be read)".into();
+    }
+    let info = String::from_utf8_lossy(&output.stdout);
+    let download = info
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Download size:"));
+    let installed = info
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Installed size:"));
+    match (download, installed) {
+        (Some(download), Some(installed)) => format!(
+            "{} download · {} installed (app ref; runtime dependencies may add more)",
+            download.trim(),
+            installed.trim()
+        ),
+        (Some(download), None) => format!(
+            "{} download (app ref; runtime dependencies may add more)",
+            download.trim()
+        ),
+        _ => "Flatpak size estimate unavailable".into(),
+    }
 }
 
 fn human_bytes(bytes: u64) -> String {
