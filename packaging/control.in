@@ -1,0 +1,12 @@
+Package: sbeam-store
+Version: @VERSION@-1
+Section: admin
+Priority: optional
+Architecture: @ARCH@
+Maintainer: SbeamOS Team
+Depends: libc6, libgcc-s1, pkexec, polkitd, flatpak, libxkbcommon-x11-0, libvulkan1, imagemagick, curl, desktop-file-utils
+Description: SbeamOS native application store
+ A native desktop application store built with Rust and rust-glass.
+ Discover applications from APT and Flathub, inspect application details,
+ install and remove packages, manage installed applications, and check updates.
+ Flatpak operations use the system-wide installation and PolicyKit authorization.

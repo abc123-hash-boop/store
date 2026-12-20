@@ -46,3 +46,14 @@ APT uses the system's configured repositories and local package indexes. Flatpak
 - Ratings and editorial reviews are not fabricated; they are not displayed unless a trusted metadata source is integrated.
 - APT installs simulate dependency resolution before changing the system, estimate archive download size and additional installed size from package metadata, and show live package-manager progress in the app detail sheet. APT resolves dependencies automatically and uses --fix-broken to repair dependency state during install.
 - Flatpak installs and removals also stream package-manager output into the detail sheet. Before installation, Sbeam Store reads Flathub remote metadata for the app ref and displays its published download and installed sizes; runtime dependencies can increase the actual transaction size.
+
+## Debian package
+
+Build a native `.deb` for the current Debian/Ubuntu architecture:
+
+```sh
+./packaging/build-deb.sh
+sudo apt install ./dist/sbeam-store_0.1.0-1_$(dpkg --print-architecture).deb
+```
+
+The package installs the application binary, desktop launcher and icon. Its package dependencies provide the runtime tools and libraries; the post-install hook attempts to add the Flathub remote as a system remote (a network failure does not abort installation). The build script produces a SHA-256 checksum beside the package. Packages are architecture-specific and must be built separately for each target architecture.
