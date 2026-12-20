@@ -37,7 +37,7 @@ enum WorkerResult {
     Search(u64, Vec<AppEntry>, String),
     Installed(Vec<AppEntry>, String),
     Action(String),
-    ActionProgress(String),
+    ActionProgress(String, f32),
     AppAction {
         message: String,
         app_id: String,
@@ -55,6 +55,8 @@ struct Store {
     selected: Option<AppEntry>,
     status: String,
     busy: bool,
+    progress: f32,
+    storage_estimate: Option<String>,
     search_generation: u64,
     tx: Sender<WorkerResult>,
     rx: Receiver<WorkerResult>,
@@ -77,6 +79,8 @@ impl Store {
             selected: None,
             status: "Connecting to software sources…".into(),
             busy: false,
+            progress: 0.0,
+            storage_estimate: None,
             search_generation: 0,
             tx,
             rx,
@@ -320,6 +324,8 @@ impl Store {
             return;
         }
         self.busy = true;
+        self.progress = 0.0;
+        self.storage_estimate = None;
         self.status = format!(
             "{} {}…",
             if install { "Installing" } else { "Removing" },
@@ -330,9 +336,20 @@ impl Store {
             let result = match app.source {
                 Source::Apt => match administrator_command("apt-get") {
                     Ok(mut command) => {
+                        if install {
+                            let estimate = apt_storage_estimate(&app.id, true);
+                            let _ = tx.send(WorkerResult::ActionProgress(
+                                format!("Dependency check complete · {estimate}"),
+                                0.0,
+                            ));
+                            if let Some(w) = &waker {
+                                w.wake();
+                            }
+                        }
                         command
                             .arg(if install { "install" } else { "remove" })
                             .arg("-y")
+                            .arg("--fix-broken")
                             .arg("--show-progress")
                             .arg("--")
                             .arg(&app.id);
@@ -395,9 +412,13 @@ impl Store {
                     ctx.toast(Some(Icon::Info), m);
                     self.refresh_installed(ctx.waker());
                 }
-                WorkerResult::ActionProgress(message) => {
+                WorkerResult::ActionProgress(message, progress) => {
                     self.busy = true;
+                    if let Some(estimate) = message.strip_prefix("Dependency check complete · ") {
+                        self.storage_estimate = Some(estimate.to_string());
+                    }
                     self.status = message;
+                    self.progress = self.progress.max(progress);
                 }
                 WorkerResult::AppAction {
                     message,
@@ -458,6 +479,103 @@ fn administrator_command(program: &str) -> Result<Command, String> {
     }
 }
 
+fn apt_storage_estimate(package: &str, install: bool) -> String {
+    let mut simulation = Command::new("apt-get");
+    simulation
+        .env("LC_ALL", "C")
+        .args(["-s", "-o", "Debug::NoLocking=1"]);
+    simulation.arg(if install { "install" } else { "remove" });
+    if install {
+        simulation.arg("--fix-broken");
+    }
+    let output = simulation.arg("--").arg(package).output();
+    let Ok(output) = output else {
+        return "Storage estimate unavailable".into();
+    };
+    if !output.status.success() {
+        return "Storage estimate unavailable".into();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut download_bytes = 0u64;
+    let mut installed_kib = 0u64;
+    let mut packages = 0usize;
+    for line in stdout.lines().filter(|line| line.starts_with("Inst ")) {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.nth(1) else {
+            continue;
+        };
+        let Some(mut version_field) = fields.next() else {
+            continue;
+        };
+        if version_field.starts_with('[') {
+            let Some(candidate_version) = fields.next() else {
+                continue;
+            };
+            version_field = candidate_version;
+        }
+        let version = version_field.trim_start_matches('(').trim_end_matches(')');
+        let spec = format!("{name}={version}");
+        let Ok(meta) = Command::new("apt-cache")
+            .arg("show")
+            .arg(&spec)
+            .env("LC_ALL", "C")
+            .output()
+        else {
+            continue;
+        };
+        if !meta.status.success() {
+            continue;
+        }
+        let metadata = String::from_utf8_lossy(&meta.stdout);
+        let mut size = None;
+        let mut installed = None;
+        for field in metadata.lines() {
+            if let Some(value) = field.strip_prefix("Size: ") {
+                size = value.parse::<u64>().ok();
+            }
+            if let Some(value) = field.strip_prefix("Installed-Size: ") {
+                installed = value.parse::<u64>().ok();
+            }
+        }
+        if let Some(value) = size {
+            download_bytes = download_bytes.saturating_add(value);
+        }
+        if let Some(value) = installed {
+            installed_kib = installed_kib.saturating_add(value);
+        }
+        packages += 1;
+    }
+    if packages == 0 {
+        return if stdout.contains("already the newest version")
+            || stdout.contains("is already the newest version")
+        {
+            "Already installed · no additional storage required".into()
+        } else {
+            "No additional packages planned".into()
+        };
+    }
+    format!(
+        "{} download · about {} additional disk space · {packages} package(s)",
+        human_bytes(download_bytes),
+        human_bytes(installed_kib.saturating_mul(1024))
+    )
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", bytes, UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
 fn command_exists(c: &str) -> bool {
     Command::new("sh")
         .args(["-c", "command -v \"$1\" >/dev/null 2>&1", "sh", c])
@@ -470,6 +588,32 @@ fn is_dpkg_installed(p: &str) -> bool {
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("install ok installed"))
 }
+fn forward_output<R: std::io::Read>(mut reader: R, tx: Sender<String>) {
+    let mut chunk = [0u8; 4096];
+    let mut pending = Vec::new();
+    loop {
+        let count = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for byte in &chunk[..count] {
+            if *byte == b'\r' || *byte == b'\n' {
+                let line = String::from_utf8_lossy(&pending).trim().to_owned();
+                if !line.is_empty() {
+                    let _ = tx.send(line);
+                }
+                pending.clear();
+            } else {
+                pending.push(*byte);
+            }
+        }
+    }
+    let line = String::from_utf8_lossy(&pending).trim().to_owned();
+    if !line.is_empty() {
+        let _ = tx.send(line);
+    }
+}
+
 fn run_action(
     mut command: Command,
     name: &str,
@@ -477,7 +621,6 @@ fn run_action(
     tx: Sender<WorkerResult>,
     waker: Option<Waker>,
 ) -> Result<String, String> {
-    use std::io::{BufRead, BufReader};
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -487,23 +630,9 @@ fn run_action(
     let stderr = child.stderr.take().expect("stderr is piped");
     let (line_tx, line_rx) = mpsc::channel::<String>();
     let stdout_tx = line_tx.clone();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let line = line.trim().to_owned();
-            if !line.is_empty() {
-                let _ = stdout_tx.send(line);
-            }
-        }
-    });
+    thread::spawn(move || forward_output(stdout, stdout_tx));
     let stderr_tx = line_tx.clone();
-    thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let line = line.trim().to_owned();
-            if !line.is_empty() {
-                let _ = stderr_tx.send(line);
-            }
-        }
-    });
+    thread::spawn(move || forward_output(stderr, stderr_tx));
     drop(line_tx);
     let mut diagnostics = Vec::new();
     loop {
@@ -516,14 +645,27 @@ fn run_action(
                 let short = if line.chars().count() > 100 {
                     format!("{}…", line.chars().take(100).collect::<String>())
                 } else {
-                    line
+                    line.clone()
                 };
-                let _ = tx.send(WorkerResult::ActionProgress(format!(
-                    "{} {} · {}",
-                    if install { "Installing" } else { "Removing" },
-                    name,
-                    short
-                )));
+                let progress = line
+                    .find('%')
+                    .and_then(|end| {
+                        let start = line[..end]
+                            .rfind(|c: char| !c.is_ascii_digit())
+                            .map_or(0, |i| i + 1);
+                        line[start..end].parse::<f32>().ok()
+                    })
+                    .map(|p| (p / 100.0).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let _ = tx.send(WorkerResult::ActionProgress(
+                    format!(
+                        "{} {} · {}",
+                        if install { "Installing" } else { "Removing" },
+                        name,
+                        short
+                    ),
+                    progress,
+                ));
                 if let Some(waker) = &waker {
                     waker.wake();
                 }
@@ -1507,6 +1649,14 @@ remarkable.",
                     );
                 }
                 ui.space(12.0);
+                if let Some(estimate) = &self.storage_estimate {
+                    ui.caption(&format!("Estimated storage: {estimate}"));
+                }
+                if self.busy {
+                    ui.add(ProgressBar::new(self.progress));
+                    ui.caption(&self.status);
+                    ui.space(8.0);
+                }
                 ui.horizontal(|ui| {
                     if app.installed {
                         if ui

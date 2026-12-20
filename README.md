@@ -44,4 +44,4 @@ APT uses the system's configured repositories and local package indexes. Flatpak
 - Flatpak installs are user-scoped; system-wide Flatpak administration is not exposed.
 - AppStream metadata and screenshots are only available when the relevant metadata is installed or published by a configured source. Apps without published screenshots show an explicit unavailable state.
 - Ratings and editorial reviews are not fabricated; they are not displayed unless a trusted metadata source is integrated.
-- Detailed per-package download progress and task cancellation remain future work.
+- APT installs simulate dependency resolution before changing the system, estimate archive download size and additional installed size from package metadata, and show live package-manager progress in the app detail sheet. APT resolves dependencies automatically and uses --fix-broken to repair dependency state during install.
