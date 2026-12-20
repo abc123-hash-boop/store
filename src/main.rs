@@ -1396,9 +1396,13 @@ remarkable.",
                                             self.selected = Some(app.clone());
                                         }
                                         ui.secondary(&app.summary);
-                                        if !app.installed
-                                            && ui.add(Button::new("Get").prominent()).clicked()
-                                        {
+                                        if app.installed {
+                                            if ui.add(Button::new("Open").prominent()).clicked() {
+                                                if let Err(error) = launch_app(&app) {
+                                                    self.status = error;
+                                                }
+                                            }
+                                        } else if ui.add(Button::new("Get").prominent()).clicked() {
                                             self.perform(app.clone(), true, waker.clone());
                                         }
                                     });
@@ -1466,19 +1470,20 @@ remarkable.",
                                                 if ui.button(&app.name).clicked() {
                                                     self.selected = Some(app.clone());
                                                 }
-                                                if !app.installed {
+                                                if app.installed {
                                                     if ui
-                                                        .add(Button::new("Get").prominent())
+                                                        .add(Button::new("Open").prominent())
                                                         .clicked()
                                                     {
-                                                        self.perform(
-                                                            app.clone(),
-                                                            true,
-                                                            waker.clone(),
-                                                        );
+                                                        if let Err(error) = launch_app(&app) {
+                                                            self.status = error;
+                                                        }
                                                     }
-                                                } else if ui.button("Details").clicked() {
-                                                    self.selected = Some(app.clone());
+                                                } else if ui
+                                                    .add(Button::new("Get").prominent())
+                                                    .clicked()
+                                                {
+                                                    self.perform(app.clone(), true, waker.clone());
                                                 }
                                             });
                                             ui.secondary(&app.summary);
@@ -1762,14 +1767,16 @@ remarkable.",
                 ui.horizontal(|ui| {
                     if app.installed {
                         if ui
-                            .add(Button::new(if self.busy {
-                                "Working…"
-                            } else {
-                                "Uninstall"
-                            }))
+                            .add(
+                                Button::new(if self.busy { "Working…" } else { "Open" })
+                                    .prominent(),
+                            )
                             .clicked()
+                            && !self.busy
                         {
-                            self.perform(app.clone(), false, waker.clone());
+                            if let Err(error) = launch_app(&app) {
+                                self.status = error;
+                            }
                         }
                     } else {
                         let label = if self.busy { "Installing…" } else { "Get" };
